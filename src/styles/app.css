@@ -274,8 +274,13 @@
     inset: 0;
     border-radius: 50%;
     background: var(--g-ok);
-    animation: ping 2s var(--ease-brand) infinite;
+    opacity: 0;
   }
+}
+
+.group:hover .live-dot::after,
+[data-active-live='true'] .live-dot::after {
+  animation: ping 2s var(--ease-brand) infinite;
 }
 
 @utility view-enter {
@@ -338,6 +343,13 @@ textarea:focus-visible,
 select:focus-visible {
   outline: none;
   box-shadow: 0 0 0 3px var(--g-halo);
+}
+
+:root[data-window-hidden='true'] *,
+:root[data-window-hidden='true'] *::before,
+:root[data-window-hidden='true'] *::after {
+  animation-play-state: paused !important;
+  transition-duration: 0.01ms !important;
 }
 
 :root[data-motion='off'] *,

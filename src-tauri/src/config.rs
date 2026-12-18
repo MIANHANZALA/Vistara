@@ -105,9 +105,9 @@ impl AppConfig {
         gpu_registry_applied: bool,
     ) -> EffectiveEngineConfig {
         let (cap, render_scale, max_particles, blur_allowed) = match self.performance_profile {
-            PerformanceProfile::Performance => (30, 0.75, 35, false),
-            PerformanceProfile::Balanced => (60, 1.0, 80, true),
-            PerformanceProfile::Quality => (120, 1.25, 240, true),
+            PerformanceProfile::Performance => (30, 0.65, 35, false),
+            PerformanceProfile::Balanced => (60, 0.85, 80, true),
+            PerformanceProfile::Quality => (120, 1.0, 240, true),
             PerformanceProfile::Custom => (u32::MAX, 1.0, 240, true),
         };
         EffectiveEngineConfig {
@@ -238,7 +238,7 @@ mod tests {
                 performance.render_scale,
                 performance.max_particles
             ),
-            (30, 0.75, 35)
+            (30, 0.65, 35)
         );
         assert!(!performance.blur_allowed);
         cfg.performance_profile = PerformanceProfile::Balanced;
@@ -249,7 +249,7 @@ mod tests {
                 balanced.render_scale,
                 balanced.max_particles
             ),
-            (60, 1.0, 80)
+            (60, 0.85, 80)
         );
         cfg.performance_profile = PerformanceProfile::Quality;
         let quality = cfg.effective_config("GPU".into(), true);
@@ -259,7 +259,7 @@ mod tests {
                 quality.render_scale,
                 quality.max_particles
             ),
-            (120, 1.25, 240)
+            (120, 1.0, 240)
         );
         cfg.performance_profile = PerformanceProfile::Custom;
         let custom = cfg.effective_config("GPU".into(), true);

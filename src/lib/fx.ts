@@ -77,7 +77,15 @@ export function installFx(): () => void {
     }
   }
 
+  const syncVisibility = () => {
+    document.documentElement.dataset.windowHidden = document.hidden ? 'true' : 'false'
+    if (document.hidden) resetMagnet()
+  }
+  syncVisibility()
+  document.addEventListener('visibilitychange', syncVisibility)
+
   const onMove = (e: PointerEvent) => {
+    if (document.hidden) return
     last = e
     if (!frame) frame = requestAnimationFrame(update)
   }
@@ -87,6 +95,7 @@ export function installFx(): () => void {
 
   return () => {
     if (frame) cancelAnimationFrame(frame)
+    document.removeEventListener('visibilitychange', syncVisibility)
     window.removeEventListener('pointermove', onMove)
     window.removeEventListener('pointerleave', resetMagnet)
     surfaceIo.disconnect()

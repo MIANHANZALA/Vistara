@@ -155,8 +155,8 @@ impl EngineInner {
             }
         }
 
-        let mut sys = System::new_all();
-        sys.refresh_cpu_all();
+        let mut sys = System::new();
+        sys.refresh_cpu_usage();
         sys.refresh_memory();
         let networks = Networks::new_with_refreshed_list();
 
@@ -342,6 +342,27 @@ pub struct SystemEventAction {
 }
 
 impl WallpaperEngine {
+    pub fn has_active_live_hosts(&self) -> bool {
+        let guard = self.inner.lock().expect("engine mutex poisoned");
+        !guard.live_payloads.is_empty() || !guard.attached_hwnds.is_empty()
+    }
+
+    pub fn has_unpaused_live_hosts(&self) -> bool {
+        let guard = self.inner.lock().expect("engine mutex poisoned");
+        !guard.manual_paused
+            && guard.auto_pause_reason.is_none()
+            && guard.live_payloads.values().any(|payload| !payload.paused)
+    }
+
+    pub fn has_live_telemetry_consumer(&self) -> bool {
+        let guard = self.inner.lock().expect("engine mutex poisoned");
+        !guard.manual_paused
+            && guard.auto_pause_reason.is_none()
+            && guard.live_payloads.values().any(|payload| {
+                !payload.paused && matches!(payload.renderer.as_str(), "sysmon" | "plugin")
+            })
+    }
+
     pub fn apply_system_event(&self, event: SystemEvent, cfg: &AppConfig) -> SystemEventAction {
         let mut guard = self.inner.lock().expect("engine mutex poisoned");
         let before = guard.manual_paused || guard.auto_pause_reason.is_some();
@@ -860,10 +881,44 @@ impl WallpaperEngine {
     }
 }
 
+pub fn should_sample_metrics(main_window_visible: bool, has_live_telemetry_consumer: bool) -> bool {
+    main_window_visible || has_live_telemetry_consumer
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{effective_pause, resolve_auto_pause_reason, WallpaperEngine};
+    use super::{effective_pause, resolve_auto_pause_reason, should_sample_metrics, WallpaperEngine};
     use crate::{config::AppConfig, db::Database, platform::SystemEvent};
+
+    #[test]
+    fn metrics_sampling_requires_visible_window_or_live_consumer() {
+        assert!(!should_sample_metrics(false, false));
+        assert!(should_sample_metrics(true, false));
+        assert!(should_sample_metrics(false, true));
+    }
+
+    #[test]
+    fn live_host_helpers_reflect_payload_and_renderer_state() {
+        let db = Database::open_in_memory().unwrap();
+        let engine = WallpaperEngine::new(&db);
+        assert!(!engine.has_active_live_hosts());
+        assert!(!engine.has_live_telemetry_consumer());
+        {
+            let mut guard = engine.inner.lock().unwrap();
+            guard.attached_hwnds.insert("monitor".into(), 1);
+            guard.live_payloads.insert("monitor".into(), super::LiveHostPayload {
+                monitor_id: "monitor".into(), wallpaper_id: "wallpaper".into(), renderer: "sysmon".into(), preset: "".into(), media_url: None,
+                paused: false, fps: 30, render_scale: 1.0, volume: 0.0, muted: true, speed: 1.0, mouse_interactive: false,
+                cpu_usage_pct: 0.0, memory_used_mb: 0, memory_total_mb: 0, blur_px: 0.0, brightness: 1.0, contrast: 1.0,
+                saturation: 1.0, hue_deg: 0, parallax_strength: 0.0, particle_count: 0, overlay_text: String::new(), overlay_opacity: 0.0,
+                transition: "fade".into(), transition_ms: 0, net_rx_kbps: 0.0, net_tx_kbps: 0.0,
+            });
+        }
+        assert!(engine.has_active_live_hosts());
+        assert!(engine.has_live_telemetry_consumer());
+        engine.inner.lock().unwrap().manual_paused = true;
+        assert!(!engine.has_live_telemetry_consumer());
+    }
     #[test]
     fn effective_pause_combines_all_sources() {
         assert!(!effective_pause(false, None, false));

@@ -89,6 +89,12 @@ pub fn run() {
                                 let _ = win.show();
                                 let _ = win.set_focus();
                             }
+                            if let Some(st) = app.try_state::<AppState>() {
+                                let metrics = st.engine.inner.lock().map(|mut guard| guard.sample_metrics());
+                                if let Ok(metrics) = metrics {
+                                    let _ = app.emit("system://metrics", &metrics);
+                                }
+                            }
                         }
                         "toggle_pause" => {
                             let st = app.state::<AppState>();
@@ -114,8 +120,13 @@ pub fn run() {
             // Background watchdog: auto-pause on fullscreen/battery & emit live telemetry
             let app_handle = app.handle().clone();
             let event_app = app_handle.clone();
+            let maintenance_requested = Arc::new(AtomicBool::new(false));
+            let event_maintenance_requested = Arc::clone(&maintenance_requested);
             tauri::async_runtime::spawn(async move {
                 while let Some(event) = event_rx.recv().await {
+                    if matches!(event, platform::SystemEvent::PowerStatusChanged | platform::SystemEvent::PowerResumed) {
+                        event_maintenance_requested.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     let st = event_app.state::<AppState>();
                     let cfg = st.config.lock().map(|c| c.clone()).unwrap_or_else(|_| config::AppConfig::default_with_dirs(&std::env::temp_dir()));
                     let action = st.engine.apply_system_event(event, &cfg);
@@ -150,17 +161,22 @@ pub fn run() {
                     }
                 }
             });
+            let ticker_maintenance_requested = Arc::clone(&maintenance_requested);
             tauri::async_runtime::spawn(async move {
                 let mut ticker = tokio::time::interval(std::time::Duration::from_secs(3));
                 let mut last_rotation: Option<std::time::Instant> = None;
+                let mut tick_count = 0u8;
                 loop {
                     ticker.tick().await;
+                    tick_count = tick_count.wrapping_add(1);
                     let st = app_handle.state::<AppState>();
                     let cfg = match st.config.lock() {
                         Ok(c) => c.clone(),
                         Err(_) => continue,
                     };
 
+                    if tick_count >= 10 || ticker_maintenance_requested.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    tick_count = 0;
                     if !cfg.schedule_suspended {
                         use chrono::{Datelike, Timelike};
                         let now = chrono::Local::now();
@@ -227,33 +243,41 @@ pub fn run() {
                             );
                         }
                     }
+                    let _ = st.engine.reconcile_monitors_and_workerw(&app_handle, &st.db);
+                    }
 
-                    let (metrics, prev_auto, next_auto, manual_paused) = {
+                    if st.engine.has_active_live_hosts() {
+                    let (prev_auto, next_auto, manual_paused) = {
                         let mut guard = match st.engine.inner.lock() {
                             Ok(g) => g,
                             Err(_) => continue,
                         };
-                        let m = guard.sample_metrics();
                         let prev = guard.auto_pause_reason.clone();
                         let next = engine::resolve_auto_pause_reason(
                             guard.session_locked || platform::is_session_locked(),
                             guard.power_suspended,
                             cfg.pause_on_fullscreen,
-                            m.fullscreen_detected,
+                            platform::is_fullscreen_or_game_active(),
                             cfg.pause_on_battery,
-                            m.battery_saver_detected,
+                            platform::is_battery_saver_active(),
                         );
                         guard.auto_pause_reason = next.clone();
-                        (m, prev, next, guard.manual_paused)
+                        (prev, next, guard.manual_paused)
                     };
 
                     if prev_auto != next_auto && !manual_paused {
                         st.engine.broadcast_pause(&app_handle, next_auto.is_some());
                     }
+                    }
 
-                    let _ = st.engine.reconcile_monitors_and_workerw(&app_handle, &st.db);
-
-                    let _ = app_handle.emit("system://metrics", &metrics);
+                    let main_visible = app_handle.get_webview_window("main")
+                        .and_then(|w| w.is_visible().ok()).unwrap_or(false);
+                    if engine::should_sample_metrics(main_visible, st.engine.has_live_telemetry_consumer()) {
+                        if let Ok(mut guard) = st.engine.inner.lock() {
+                            let metrics = guard.sample_metrics();
+                            let _ = app_handle.emit("system://metrics", &metrics);
+                        }
+                    }
                 }
             });
 

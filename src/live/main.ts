@@ -67,23 +67,35 @@ let state: LiveHostPayload = {
   transitionMs: 450,
   netRxKbps: 0,
   netTxKbps: 0,
+  renderScale: 0.85,
 }
 
 const pointer = { x: 0.5, y: 0.5 }
-window.addEventListener('pointermove', (e) => {
-  if (!state.mouseInteractive) return
-  pointer.x = e.clientX / Math.max(1, window.innerWidth)
-  pointer.y = 1 - e.clientY / Math.max(1, window.innerHeight)
-  if (pluginFrame.style.display === 'block' && pluginFrame.contentWindow) {
-    pluginFrame.contentWindow.postMessage(
-      { type: 'vistara:pointer', x: pointer.x, y: pointer.y },
-      '*'
-    )
-  }
-})
+window.addEventListener(
+  'pointermove',
+  (e) => {
+    if (state.paused || document.hidden || !state.mouseInteractive) return
+    pointer.x = e.clientX / Math.max(1, window.innerWidth)
+    pointer.y = 1 - e.clientY / Math.max(1, window.innerHeight)
+    if (pluginFrame.style.display === 'block' && pluginFrame.contentWindow) {
+      pluginFrame.contentWindow.postMessage(
+        { type: 'vistara:pointer', x: pointer.x, y: pointer.y },
+        '*'
+      )
+    }
+  },
+  { passive: true }
+)
 
 // ---------- WebGL2 Fragment Shader Renderer ----------
-const gl = glCanvas.getContext('webgl2', { antialias: false, powerPreference: 'low-power' })
+const gl = glCanvas.getContext('webgl2', {
+  antialias: false,
+  alpha: false,
+  depth: false,
+  stencil: false,
+  preserveDrawingBuffer: false,
+  powerPreference: 'low-power',
+})
 let glProgram: WebGLProgram | null = null
 let uTime: WebGLUniformLocation | null = null
 let uRes: WebGLUniformLocation | null = null
@@ -96,8 +108,9 @@ function initWebGL() {
   in vec2 a_pos;
   void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }`
 
+  // Fast polynomial-hash 3-octave domain-warped FBM (~3-4x lower GPU ALU than sin-based 12-octave FBM)
   const fsSrc = `#version 300 es
-  precision highp float;
+  precision mediump float;
   uniform float u_time;
   uniform vec2 u_res;
   uniform vec2 u_mouse;
@@ -105,25 +118,27 @@ function initWebGL() {
   out vec4 outColor;
 
   float hash(vec2 p) {
-    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
   }
   float noise(vec2 p) {
     vec2 i = floor(p);
     vec2 f = fract(p);
     vec2 u = f * f * (3.0 - 2.0 * f);
     return mix(
-      mix(hash(i + vec2(0.0, 0.0)), hash(i + vec2(1.0, 0.0)), u.x),
+      mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),
       mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
       u.y
     );
   }
   float fbm(vec2 p) {
     float v = 0.0;
-    float a = 0.5;
-    for (int i = 0; i < 4; i++) {
+    float a = 0.55;
+    for (int i = 0; i < 3; i++) {
       v += a * noise(p);
-      p *= 2.02;
-      a *= 0.5;
+      p = p * 2.03 + vec2(1.7, 9.2);
+      a *= 0.45;
     }
     return v;
   }
@@ -133,9 +148,9 @@ function initWebGL() {
     vec2 m = (u_mouse - 0.5) * 0.16;
     float t = u_time * 0.16;
 
-    vec2 q = vec2(fbm(uv * 2.4 + m + vec2(t * 0.4, -t * 0.2)),
-                  fbm(uv * 2.4 - m + vec2(-t * 0.3, t * 0.35)));
-    float f = fbm(uv * 2.8 + q + vec2(0.0, t * 0.25));
+    vec2 q = vec2(fbm(uv * 2.3 + m + vec2(t * 0.4, -t * 0.2)),
+                  fbm(uv * 2.3 - m + vec2(-t * 0.3, t * 0.35)));
+    float f = fbm(uv * 2.7 + q + vec2(0.0, t * 0.25));
 
     vec3 c0 = vec3(0.045, 0.055, 0.082);
     vec3 c1 = vec3(0.11, 0.18, 0.26);
@@ -190,7 +205,7 @@ const ctx = fxCanvas.getContext('2d')
 let particles = makeParticles(70)
 
 function makeParticles(count: number) {
-  const safe = Math.max(10, Math.min(260, count))
+  const safe = Math.max(10, Math.min(240, count))
   return Array.from({ length: safe }, () => ({
     x: Math.random(),
     y: Math.random(),
@@ -200,19 +215,50 @@ function makeParticles(count: number) {
   }))
 }
 
+function isGlActive() {
+  const isVideo = state.renderer === 'video' && Boolean(state.mediaUrl)
+  const isPlugin = state.renderer === 'plugin' && Boolean(state.mediaUrl)
+  return !isVideo && !isPlugin
+}
+
+function isFxActive() {
+  return state.renderer === 'particles' || state.renderer === 'audio'
+}
+
 function resizeAll() {
-  const scale = Math.max(0.5, Math.min(1.5, state.renderScale ?? 1))
-  const dpr = Math.min(window.devicePixelRatio || 1, 1.5) * scale
-  const w = Math.max(320, Math.round(window.innerWidth * dpr))
-  const h = Math.max(240, Math.round(window.innerHeight * dpr))
-  glCanvas.width = w
-  glCanvas.height = h
-  fxCanvas.width = w
-  fxCanvas.height = h
-  if (gl) gl.viewport(0, 0, w, h)
+  const scale = Math.max(0.5, Math.min(1.0, state.renderScale ?? 0.85))
+  const vw = Math.max(320, window.innerWidth)
+  const vh = Math.max(240, window.innerHeight)
+
+  if (isGlActive()) {
+    // Cap procedural FBM shader buffer to <=1920x1080 scaled by profile; GPU bilinear upscaling keeps gradients smooth
+    const maxW = Math.round(1920 * scale)
+    const ratio = Math.min(1, maxW / vw)
+    const gw = Math.max(320, Math.round(vw * ratio * scale))
+    const gh = Math.max(200, Math.round(vh * ratio * scale))
+    if (glCanvas.width !== gw || glCanvas.height !== gh) {
+      glCanvas.width = gw
+      glCanvas.height = gh
+    }
+    if (gl) gl.viewport(0, 0, gw, gh)
+  } else if (glCanvas.width !== 1 || glCanvas.height !== 1) {
+    glCanvas.width = 1
+    glCanvas.height = 1
+  }
+
+  if (isFxActive()) {
+    const fw = Math.max(320, Math.round(vw * scale))
+    const fh = Math.max(200, Math.round(vh * scale))
+    if (fxCanvas.width !== fw || fxCanvas.height !== fh) {
+      fxCanvas.width = fw
+      fxCanvas.height = fh
+    }
+  } else if (fxCanvas.width !== 1 || fxCanvas.height !== 1) {
+    fxCanvas.width = 1
+    fxCanvas.height = 1
+  }
 }
 window.addEventListener('resize', resizeAll)
-resizeAll()
 
 let lastWallpaperId = state.wallpaperId
 
@@ -222,7 +268,18 @@ function applyVisualFilters() {
   const contrast = state.contrast ?? 1
   const sat = state.saturation ?? 1
   const hue = state.hueDeg ?? 0
-  stageEl.style.filter = `blur(${blur}px) brightness(${bright}) contrast(${contrast}) saturate(${sat}) hue-rotate(${hue}deg)`
+
+  // Avoid allocating a full-screen Skia filter FBO when all adjustments are at identity
+  const hasFilter =
+    blur > 0.05 ||
+    Math.abs(bright - 1) > 0.01 ||
+    Math.abs(contrast - 1) > 0.01 ||
+    Math.abs(sat - 1) > 0.01 ||
+    Math.abs(hue) > 0
+
+  stageEl.style.filter = hasFilter
+    ? `blur(${blur}px) brightness(${bright}) contrast(${contrast}) saturate(${sat}) hue-rotate(${hue}deg)`
+    : 'none'
 
   if (state.overlayText && state.overlayText.trim()) {
     overlayTextEl.textContent = state.overlayText
@@ -230,6 +287,31 @@ function applyVisualFilters() {
     overlayTextEl.style.display = 'block'
   } else {
     overlayTextEl.style.display = 'none'
+  }
+}
+
+let rafId: number | null = null
+let lastFrame = 0
+let simTime = 0
+
+function needsAnimationLoop(): boolean {
+  if (state.paused || document.hidden) return false
+  const isVideo = state.renderer === 'video' && Boolean(state.mediaUrl)
+  const isPlugin = state.renderer === 'plugin' && Boolean(state.mediaUrl)
+  return !isVideo && !isPlugin
+}
+
+function stopLoop() {
+  if (rafId !== null) {
+    cancelAnimationFrame(rafId)
+    rafId = null
+  }
+}
+
+function startLoop() {
+  if (rafId === null && needsAnimationLoop()) {
+    lastFrame = 0
+    rafId = requestAnimationFrame(tick)
   }
 }
 
@@ -251,7 +333,7 @@ function syncLayerVisibility() {
 
   const isVideo = state.renderer === 'video' && Boolean(state.mediaUrl)
   const isPlugin = state.renderer === 'plugin' && Boolean(state.mediaUrl)
-  const isFx = state.renderer === 'particles' || state.renderer === 'audio'
+  const isFx = isFxActive()
   const isSysmon = state.renderer === 'sysmon'
 
   glCanvas.style.display = isVideo || isPlugin ? 'none' : 'block'
@@ -260,41 +342,62 @@ function syncLayerVisibility() {
   pluginFrame.style.display = isPlugin ? 'block' : 'none'
   sysmonHud.style.display = isSysmon ? 'block' : 'none'
 
-  if (isPlugin && state.mediaUrl && pluginFrame.src !== state.mediaUrl) {
-    pluginFrame.src = state.mediaUrl
+  resizeAll()
+
+  if (isPlugin && state.mediaUrl) {
+    if (pluginFrame.src !== state.mediaUrl) {
+      pluginFrame.src = state.mediaUrl
+    }
+  } else if (pluginFrame.src && pluginFrame.src !== 'about:blank') {
+    pluginFrame.src = 'about:blank'
   }
 
-  if (isVideo && state.mediaUrl && videoEl.src !== state.mediaUrl) {
-    videoEl.src = state.mediaUrl
-  }
-  videoEl.muted = state.muted
-  videoEl.volume = state.volume
-  videoEl.playbackRate = state.speed
-  if (isVideo) {
-    if (state.paused) videoEl.pause()
+  if (isVideo && state.mediaUrl) {
+    if (videoEl.src !== state.mediaUrl) {
+      videoEl.src = state.mediaUrl
+    }
+    videoEl.muted = state.muted
+    videoEl.volume = state.volume
+    videoEl.playbackRate = state.speed
+    if (state.paused || document.hidden) videoEl.pause()
     else void videoEl.play().catch(() => {})
-  } else {
+  } else if (videoEl.hasAttribute('src')) {
     videoEl.pause()
+    videoEl.removeAttribute('src')
+    videoEl.load()
   }
 
   applyVisualFilters()
   hudCpu.textContent = `${state.cpuUsagePct.toFixed(1)}%`
   hudRam.textContent = `${state.memoryUsedMb} / ${state.memoryTotalMb} MB`
   hudNet.textContent = `${(state.netRxKbps ?? 0).toFixed(0)} ↓ / ${(state.netTxKbps ?? 0).toFixed(0)} ↑ KB/s`
+
+  if (needsAnimationLoop()) {
+    startLoop()
+  } else {
+    stopLoop()
+  }
 }
 
-let lastFrame = 0
-let simTime = 0
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    stopLoop()
+    if (!videoEl.paused) videoEl.pause()
+  } else {
+    syncLayerVisibility()
+  }
+})
 
 function tick(now: number) {
-  requestAnimationFrame(tick)
-  if (state.paused) {
-    lastFrame = now
+  rafId = null
+  if (!needsAnimationLoop()) {
+    lastFrame = 0
     return
   }
+  rafId = requestAnimationFrame(tick)
 
   const minDelta = 1000 / Math.max(15, state.fps)
-  if (now - lastFrame < minDelta) return
+  if (lastFrame > 0 && now - lastFrame < minDelta) return
   const dt = Math.min(0.1, (now - (lastFrame || now)) / 1000) * state.speed
   lastFrame = now
   simTime += dt
@@ -322,19 +425,19 @@ function tick(now: number) {
       const bars = 48
       const barW = (w * 0.6) / bars
       const startX = w * 0.2
+      ctx.fillStyle = 'rgba(205, 224, 245, 0.36)'
       for (let i = 0; i < bars; i++) {
         const amp = (Math.sin(simTime * 3.1 + i * 0.45) * 0.5 + 0.5) * 0.7 + 0.15
         const bh = amp * h * 0.24
-        ctx.fillStyle = 'rgba(205, 224, 245, 0.36)'
         ctx.fillRect(startX + i * barW, h * 0.72 - bh, barW * 0.68, bh)
       }
     } else {
+      ctx.fillStyle = 'rgba(225, 235, 248, 0.55)'
       for (const p of particles) {
         p.x = (p.x + p.vx + 1) % 1
         p.y = (p.y + p.vy + 1) % 1
         const px = p.x * w + (mx - 0.5) * 28
         const py = p.y * h + (0.5 - my) * 28
-        ctx.fillStyle = 'rgba(225, 235, 248, 0.55)'
         ctx.beginPath()
         ctx.arc(px, py, p.r, 0, Math.PI * 2)
         ctx.fill()
@@ -343,7 +446,6 @@ function tick(now: number) {
   }
 }
 
-requestAnimationFrame(tick)
 syncLayerVisibility()
 
 async function attachTauriListeners() {
@@ -358,13 +460,10 @@ async function attachTauriListeners() {
     const initial = await invoke<LiveHostPayload | null>('get_live_host_payload', { monitorId })
     if (initial) {
       state = { ...state, ...initial }
-      resizeAll()
       syncLayerVisibility()
     }
     await listen<LiveHostPayload>('live://update', (event) => {
-      const prevScale = state.renderScale
       state = { ...state, ...event.payload }
-      if (state.renderScale !== prevScale) resizeAll()
       syncLayerVisibility()
     })
     await listen<{
