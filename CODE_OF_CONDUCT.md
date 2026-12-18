@@ -1,7 +1,19 @@
 # Contributor Covenant Code of Conduct
 
-We are committed to providing a welcoming, respectful, and harassment-free experience for everyone contributing to Vistara, regardless of background or experience level.
+## Our Pledge
+We are committed to providing a welcoming, respectful, and harassment-free experience for everyone contributing to **Vistara**, regardless of age, body size, disability, ethnicity, gender identity and expression, level of experience, nationality, personal appearance, race, religion, or sexual identity and orientation.
 
-- Be respectful and constructive in code reviews and issues.
-- Focus on what is best for the community and open-source software quality.
-- Unacceptable behavior may be reported to the project maintainers.
+## Our Standards
+Examples of behavior that contributes to a positive environment:
+- Using welcoming and inclusive language
+- Being respectful of differing viewpoints and experiences
+- Gracefully accepting constructive criticism
+- Focusing on what is best for the community and open-source software quality
+
+Examples of unacceptable behavior:
+- Harassment, personal attacks, or derogatory comments
+- Publishing others' private information without explicit permission
+- Trolling, insulting comments, or sustained disruption of discussions
+
+## Enforcement
+Instances of abusive, harassing, or otherwise unacceptable behavior may be reported privately to the project maintainers. All complaints will be reviewed fairly and promptly.

@@ -1,0 +1,57 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in Vistara
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please check existing issues and `BUGS.md` first, and never paste personal API keys or private paths.
+  - type: input
+    id: version
+    attributes:
+      label: Vistara Version
+      description: Shown in Settings -> Engine, Plugins & Capabilities
+      placeholder: "1.0.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: install_type
+    attributes:
+      label: Installation Type
+      options:
+        - NSIS Installer (.exe)
+        - WiX Installer (.msi)
+        - Portable (vistara.exe)
+        - Built from source
+    validations:
+      required: true
+  - type: input
+    id: windows_version
+    attributes:
+      label: Windows Version & GPU
+      placeholder: "Windows 11 24H2 / RTX 4060"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the bug
+      description: What happened vs. what you expected to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Live Wallpapers
+        2. Select ...
+        3. Click Download & Apply
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log lines (%LOCALAPPDATA%\Vistara\logs\vistara.log)
+      render: text

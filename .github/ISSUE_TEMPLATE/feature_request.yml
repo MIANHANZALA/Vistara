@@ -1,0 +1,18 @@
+name: Feature Request
+description: Suggest an improvement aligned with Vistara's non-AI, local-first scope
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Describe the feature or improvement clearly.
+    validations:
+      required: true
+  - type: textarea
+    id: rationale
+    attributes:
+      label: Use case / Motivation
+    validations:
+      required: true

@@ -5,3 +5,30 @@ src-tauri/target/
 .env
 .env.*
 !.env.example
+
+# Local SQLite databases & journals
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Local caches, managed library & temporary downloads
+cache/
+library/
+*.part
+*.tmp
+*.bak
+
+# Credentials, certificates & private keys
+*.pem
+*.key
+*.pfx
+*.p12
+credentials*.json
+secrets.*
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+.idea/
