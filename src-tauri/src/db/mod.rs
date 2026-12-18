@@ -178,8 +178,14 @@ impl Database {
             .collect::<Result<std::collections::HashSet<_>, _>>()?;
         Ok(ids)
     }
-    pub fn get_imported_wallpaper(&self, id: &str) -> VistaraResult<Option<ImportedWallpaperRecord>> {
-        Ok(self.list_imported_wallpapers()?.into_iter().find(|rec| rec.id == id))
+    pub fn get_imported_wallpaper(
+        &self,
+        id: &str,
+    ) -> VistaraResult<Option<ImportedWallpaperRecord>> {
+        Ok(self
+            .list_imported_wallpapers()?
+            .into_iter()
+            .find(|rec| rec.id == id))
     }
     pub fn is_imported_wallpaper(&self, wallpaper_id: &str) -> VistaraResult<bool> {
         let conn = self.conn.lock().expect("db mutex poisoned");

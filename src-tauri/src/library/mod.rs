@@ -88,7 +88,9 @@ pub fn import_local_wallpaper(
         created_at: chrono::Utc::now().timestamp(),
         thumbnail_path: if kind == "static" {
             generate_image_thumbnail(&target, &library_root.join("thumbs"), &id)
-        } else { None },
+        } else {
+            None
+        },
         file_exists: true,
     };
     if let Err(err) = db.insert_imported_wallpaper(&record) {
@@ -134,7 +136,11 @@ pub fn resolve_imported_metadata(rec: &mut ImportedWallpaperRecord, library_root
         rec.thumbnail_path = if thumbnail.is_file() {
             Some(thumbnail.to_string_lossy().into_owned())
         } else {
-            generate_image_thumbnail(Path::new(&rec.file_path), &library_root.join("thumbs"), &rec.id)
+            generate_image_thumbnail(
+                Path::new(&rec.file_path),
+                &library_root.join("thumbs"),
+                &rec.id,
+            )
         };
     } else {
         rec.thumbnail_path = None;
@@ -146,8 +152,7 @@ pub fn remove_imported_wallpaper(
     id: &str,
     library_root: &Path,
 ) -> VistaraResult<()> {
-    let Some(record) = db.get_imported_wallpaper(id)?
-    else {
+    let Some(record) = db.get_imported_wallpaper(id)? else {
         return Err(VistaraError::NotFound(id.into()));
     };
     let root = library_root
@@ -157,14 +162,16 @@ pub fn remove_imported_wallpaper(
     if path.exists() {
         let canonical = path.canonicalize().map_err(VistaraError::Io)?;
         if !canonical.starts_with(&root) {
-        return Err(VistaraError::Security(
-            "Imported file is outside Vistara's library".into(),
-        ));
+            return Err(VistaraError::Security(
+                "Imported file is outside Vistara's library".into(),
+            ));
         }
         fs::remove_file(canonical)?;
     }
     let thumbnail = library_root.join("thumbs").join(format!("{id}.jpg"));
-    if thumbnail.exists() { let _ = fs::remove_file(thumbnail); }
+    if thumbnail.exists() {
+        let _ = fs::remove_file(thumbnail);
+    }
     db.delete_imported_wallpaper(id)?;
     Ok(())
 }
@@ -188,7 +195,10 @@ mod tests {
         let rec = import_local_wallpaper(&db, &src, &root.join("library")).unwrap();
         assert_eq!((rec.width, rec.height), (3, 2));
         assert!(rec.file_exists);
-        assert!(rec.thumbnail_path.as_ref().is_some_and(|p| Path::new(p).is_file()));
+        assert!(rec
+            .thumbnail_path
+            .as_ref()
+            .is_some_and(|p| Path::new(p).is_file()));
         assert!(src.exists());
         assert_eq!(db.list_imported_wallpapers().unwrap().len(), 1);
         let _ = fs::remove_dir_all(root);
@@ -231,7 +241,10 @@ mod tests {
         let root = temp_dir();
         fs::create_dir_all(&root).unwrap();
         let src = root.join("source.mp4");
-        File::create(&src).unwrap().write_all(b"\0\0\0\x18ftypisom").unwrap();
+        File::create(&src)
+            .unwrap()
+            .write_all(b"\0\0\0\x18ftypisom")
+            .unwrap();
         let db = Database::open_in_memory().unwrap();
         let rec = import_local_wallpaper(&db, &src, &root.join("library")).unwrap();
         assert_eq!(rec.kind, "live");

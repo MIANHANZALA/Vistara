@@ -59,7 +59,9 @@ pub fn list_imported_wallpapers(
         .list_imported_wallpapers()
         .map_err(|e| e.to_string())?;
     let library = app_data_root().join("library");
-    for rec in &mut records { crate::library::resolve_imported_metadata(rec, &library); }
+    for rec in &mut records {
+        crate::library::resolve_imported_metadata(rec, &library);
+    }
     Ok(records)
 }
 
@@ -199,7 +201,7 @@ pub fn refresh_monitors(state: State<'_, AppState>) -> Result<Vec<MonitorView>, 
 }
 
 #[tauri::command]
-pub fn apply_wallpaper(
+pub async fn apply_wallpaper(
     app: AppHandle,
     state: State<'_, AppState>,
     request: ApplyWallpaperRequest,
@@ -302,13 +304,30 @@ pub async fn start_download(
     target_monitor_id: String,
     auto_apply: bool,
 ) -> Result<String, String> {
-    if wallpaper.provider == "local-import" || state.db.is_imported_wallpaper(&wallpaper.id).unwrap_or(false) {
-        let mut rec = state.db.get_imported_wallpaper(&wallpaper.id).map_err(|e| e.to_string())?
+    if wallpaper.provider == "local-import"
+        || state
+            .db
+            .is_imported_wallpaper(&wallpaper.id)
+            .unwrap_or(false)
+    {
+        let mut rec = state
+            .db
+            .get_imported_wallpaper(&wallpaper.id)
+            .map_err(|e| e.to_string())?
             .ok_or_else(|| "Imported wallpaper record was not found".to_string())?;
         crate::library::resolve_imported_metadata(&mut rec, &app_data_root().join("library"));
-        if !rec.file_exists { return Err(format!("Imported wallpaper file is missing: {}", rec.file_path)); }
+        if !rec.file_exists {
+            return Err(format!(
+                "Imported wallpaper file is missing: {}",
+                rec.file_path
+            ));
+        }
         if auto_apply {
-            let cfg = state.config.lock().map_err(|_| "Config lock poisoned")?.clone();
+            let cfg = state
+                .config
+                .lock()
+                .map_err(|_| "Config lock poisoned")?
+                .clone();
             let preserved_fit_mode = {
                 let guard = state
                     .engine
@@ -325,13 +344,33 @@ pub async fn start_download(
                     .unwrap_or(FitMode::Fill)
             };
             let req = ApplyWallpaperRequest {
-                wallpaper_id: rec.id, monitor_id: if target_monitor_id == "all" { None } else { Some(target_monitor_id) },
-                quality, custom_spec, fit_mode: preserved_fit_mode, is_live: rec.kind == "live",
-                live_renderer: if rec.kind == "live" { Some("video".into()) } else { None },
-                shader_preset: None, file_path: Some(rec.file_path), image_url: None,
-                volume: Some(cfg.volume), muted: Some(cfg.muted), speed: Some(1.0), mouse_interactive: Some(true),
+                wallpaper_id: rec.id,
+                monitor_id: if target_monitor_id == "all" {
+                    None
+                } else {
+                    Some(target_monitor_id)
+                },
+                quality,
+                custom_spec,
+                fit_mode: preserved_fit_mode,
+                is_live: rec.kind == "live",
+                live_renderer: if rec.kind == "live" {
+                    Some("video".into())
+                } else {
+                    None
+                },
+                shader_preset: None,
+                file_path: Some(rec.file_path),
+                image_url: None,
+                volume: Some(cfg.volume),
+                muted: Some(cfg.muted),
+                speed: Some(1.0),
+                mouse_interactive: Some(true),
             };
-            state.engine.apply(&app, &state.db, &cfg, req).map_err(|e| e.to_string())?;
+            state
+                .engine
+                .apply(&app, &state.db, &cfg, req)
+                .map_err(|e| e.to_string())?;
         }
         return Ok("local-applied".into());
     }
@@ -673,7 +712,7 @@ pub fn delete_playlist(state: State<'_, AppState>, id: String) -> Result<(), Str
 }
 
 #[tauri::command]
-pub fn advance_active_playlist(
+pub async fn advance_active_playlist(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Option<String>, String> {
@@ -722,15 +761,32 @@ pub fn advance_active_playlist(
             mouse_interactive: Some(true),
         };
         let _ = state.engine.apply(&app, &state.db, &cfg, req);
-    } else if let Some(mut rec) = state.db.get_imported_wallpaper(&next_id).map_err(|e| e.to_string())? {
+    } else if let Some(mut rec) = state
+        .db
+        .get_imported_wallpaper(&next_id)
+        .map_err(|e| e.to_string())?
+    {
         crate::library::resolve_imported_metadata(&mut rec, &app_data_root().join("library"));
         if rec.file_exists {
             let req = ApplyWallpaperRequest {
-                wallpaper_id: rec.id, monitor_id: None, quality: cfg.default_quality,
-                custom_spec: Some(cfg.custom_quality_spec.clone()), fit_mode: FitMode::Fill,
-                is_live: rec.kind == "live", live_renderer: if rec.kind == "live" { Some("video".into()) } else { None },
-                shader_preset: None, file_path: Some(rec.file_path), image_url: None,
-                volume: Some(cfg.volume), muted: Some(cfg.muted), speed: Some(1.0), mouse_interactive: Some(true),
+                wallpaper_id: rec.id,
+                monitor_id: None,
+                quality: cfg.default_quality,
+                custom_spec: Some(cfg.custom_quality_spec.clone()),
+                fit_mode: FitMode::Fill,
+                is_live: rec.kind == "live",
+                live_renderer: if rec.kind == "live" {
+                    Some("video".into())
+                } else {
+                    None
+                },
+                shader_preset: None,
+                file_path: Some(rec.file_path),
+                image_url: None,
+                volume: Some(cfg.volume),
+                muted: Some(cfg.muted),
+                speed: Some(1.0),
+                mouse_interactive: Some(true),
             };
             let _ = state.engine.apply(&app, &state.db, &cfg, req);
         }

@@ -62,6 +62,15 @@ pub fn run() {
         .setup(move |app| {
             let (mut event_rx, event_handle) = platform::spawn_system_event_listener()?;
             app.manage(SystemEventsState(Mutex::new(Some(event_handle))));
+            let startup_app = app.handle().clone();
+            let startup_state = app.state::<AppState>();
+            let startup_engine = Arc::clone(&startup_state.engine);
+            let startup_db = Arc::clone(&startup_state.db);
+            let startup_cfg = startup_state.config.lock().map(|c| c.clone()).unwrap_or_else(|_| config::AppConfig::default_with_dirs(&std::env::temp_dir()));
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                startup_engine.restore_saved_wallpapers(&startup_app, &startup_db, &startup_cfg);
+            });
             if start_minimized {
                 if let Some(main) = app.get_webview_window("main") {
                     let _ = main.hide();
@@ -240,7 +249,7 @@ pub fn run() {
                             let _ = commands::advance_active_playlist(
                                 app_handle.clone(),
                                 app_handle.state::<AppState>(),
-                            );
+                            ).await;
                         }
                     }
                     let _ = st.engine.reconcile_monitors_and_workerw(&app_handle, &st.db);

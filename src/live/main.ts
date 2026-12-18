@@ -395,8 +395,16 @@ function syncLayerVisibility() {
     videoEl.muted = state.muted
     videoEl.volume = state.volume
     videoEl.playbackRate = state.speed
-    if (state.paused || document.hidden) videoEl.pause()
-    else void videoEl.play().catch(() => {})
+    if (state.paused || document.hidden) {
+      videoEl.pause()
+    } else {
+      void videoEl.play().catch(() => {
+        if (!videoEl.muted) {
+          videoEl.muted = true
+          void videoEl.play().catch(() => {})
+        }
+      })
+    }
   } else if (videoEl.hasAttribute('src')) {
     videoEl.pause()
     videoEl.removeAttribute('src')
@@ -481,6 +489,10 @@ function tick(now: number) {
     }
   }
 }
+
+videoEl.addEventListener('error', () => {
+  console.error('[vistara-live] video playback error', videoEl.error?.message ?? videoEl.src)
+})
 
 syncLayerVisibility()
 

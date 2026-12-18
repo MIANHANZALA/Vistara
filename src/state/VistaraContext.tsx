@@ -619,6 +619,8 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
     [catalogItems, importedWallpapers, pushToast]
   )
 
+  const applyingLocalRef = useRef<Set<string>>(new Set())
+
   const applyLocalWallpaper = useCallback(
     (
       wallpaper: Wallpaper,
@@ -636,6 +638,11 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
         return
       }
 
+      const opKey = `${wallpaper.id}:${monitorTarget}`
+      if (applyingLocalRef.current.has(opKey)) {
+        return
+      }
+
       const fitMode = options?.fitMode ?? 'fill'
       const targetLabel =
         monitorTarget === 'all'
@@ -643,6 +650,7 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
           : monitors.find((m) => m.id === monitorTarget)?.name ?? 'Display'
 
       if (isTauriRuntime()) {
+        applyingLocalRef.current.add(opKey)
         void applyWallpaperToEngineDetailed({
           wallpaper,
           monitorId: monitorTarget === 'all' ? null : monitorTarget,
@@ -654,23 +662,27 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
           muted: options?.muted ?? settings.muted,
           speed: options?.speed ?? 1,
           mouseInteractive: options?.mouseInteractive ?? true,
-        }).then((res) => {
-          if (!res || !res.ok) {
-            pushToast(
-              'Failed to apply local wallpaper',
-              res && !res.ok ? res.error : wallpaper.title
-            )
-            return
-          }
-          void fetchMonitors().then((mons) => {
-            if (mons && mons.length > 0) setMonitors(mons)
-          })
-          pushToast(
-            `Applied ${wallpaper.title}`,
-            `${formatQualityLabel(quality, customSpec)} · ${targetLabel}`,
-            'success'
-          )
         })
+          .then((res) => {
+            if (!res || !res.ok) {
+              pushToast(
+                'Failed to apply local wallpaper',
+                res && !res.ok ? res.error : wallpaper.title
+              )
+              return
+            }
+            void fetchMonitors().then((mons) => {
+              if (mons && mons.length > 0) setMonitors(mons)
+            })
+            pushToast(
+              `Applied ${wallpaper.title}`,
+              `${formatQualityLabel(quality, customSpec)} · ${targetLabel}`,
+              'success'
+            )
+          })
+          .finally(() => {
+            applyingLocalRef.current.delete(opKey)
+          })
         return
       }
 

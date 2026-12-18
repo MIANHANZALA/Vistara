@@ -3,7 +3,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, TRUE};
+use windows_sys::Win32::Foundation::{GetLastError, SetLastError, BOOL, HWND, LPARAM, RECT, TRUE};
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayDevicesW, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, DEVMODEW,
     DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFOEXW,
@@ -17,12 +17,14 @@ use windows_sys::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetSystemMetrics,
-    GetWindowLongW, GetWindowRect, IsWindow, IsWindowVisible, SendMessageTimeoutW, SetParent,
-    SetWindowLongW, SetWindowPos, SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE, HWND_BOTTOM,
-    MONITORINFOF_PRIMARY, SMTO_NORMAL, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
+    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetParent,
+    GetSystemMetrics, GetWindowLongW, GetWindowRect, IsWindow, IsWindowVisible,
+    SendMessageTimeoutW, SetParent, SetWindowLongW, SetWindowPos, SystemParametersInfoW,
+    GWL_EXSTYLE, GWL_STYLE, HWND_BOTTOM, HWND_TOP, MONITORINFOF_PRIMARY, SMTO_NORMAL,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPIF_SENDCHANGE,
+    SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_DLGFRAME,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
 };
 
 use super::{classify_aspect_ratio, recommend_quality_for_resolution, DetectedMonitor, FitMode};
@@ -431,7 +433,7 @@ pub fn reposition_live_hwnd(
             y.saturating_sub(vy),
             width as i32,
             height as i32,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOZORDER,
         )
     } == 0
     {
@@ -481,12 +483,14 @@ pub fn find_or_spawn_workerw() -> VistaraResult<HWND> {
         let ptr = &mut workerw as *mut HWND as LPARAM;
         EnumWindows(Some(find_workerw_proc), ptr);
 
-        if workerw.is_null() {
-            // Windows 11 24H2+ may host desktop directly under Progman
-            Ok(progman)
-        } else {
-            Ok(workerw)
+        if !workerw.is_null() {
+            return Ok(workerw);
         }
+        let child = FindWindowExW(progman, null_mut(), to_wide("WorkerW").as_ptr(), null());
+        if !child.is_null() {
+            return Ok(child);
+        }
+        Ok(progman)
     }
 }
 
@@ -505,16 +509,28 @@ pub fn attach_window_to_desktop(
 
     unsafe {
         let style = GetWindowLongW(hwnd, GWL_STYLE);
-        let new_style =
-            (style & !(WS_CAPTION as i32) & !(WS_THICKFRAME as i32) & !(WS_POPUP as i32))
-                | (WS_CHILD as i32)
-                | (WS_VISIBLE as i32);
+        let new_style = style
+            & !(WS_CAPTION as i32)
+            & !(WS_THICKFRAME as i32)
+            & !(WS_POPUP as i32)
+            & !(WS_BORDER as i32)
+            & !(WS_DLGFRAME as i32)
+            | (WS_CHILD as i32)
+            | (WS_VISIBLE as i32)
+            | (WS_CLIPSIBLINGS as i32);
         SetWindowLongW(hwnd, GWL_STYLE, new_style);
 
         let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-        SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style | (WS_EX_TOOLWINDOW as i32));
+        SetWindowLongW(
+            hwnd,
+            GWL_EXSTYLE,
+            ex_style | (WS_EX_TOOLWINDOW as i32) | (WS_EX_NOACTIVATE as i32),
+        );
 
-        if SetParent(hwnd, workerw).is_null() {
+        SetLastError(0);
+        let prev = SetParent(hwnd, workerw);
+        let err = GetLastError();
+        if (prev.is_null() && err != 0) || GetParent(hwnd) != workerw {
             return Err(VistaraError::Platform("SetParent(WorkerW) failed".into()));
         }
 
@@ -523,20 +539,34 @@ pub fn attach_window_to_desktop(
         let rel_x = x.saturating_sub(vx);
         let rel_y = y.saturating_sub(vy);
 
+        let progman_name = to_wide("Progman");
+        let progman = FindWindowW(progman_name.as_ptr(), null());
+        let def_view = to_wide("SHELLDLL_DefView");
+        let insert_after = if workerw == progman {
+            let shell = FindWindowExW(workerw, null_mut(), def_view.as_ptr(), null());
+            if shell.is_null() {
+                HWND_TOP
+            } else {
+                shell
+            }
+        } else {
+            HWND_TOP
+        };
         if SetWindowPos(
             hwnd,
-            HWND_BOTTOM,
+            insert_after,
             rel_x,
             rel_y,
             width as i32,
             height as i32,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
         ) == 0
         {
             return Err(VistaraError::Platform(
                 "SetWindowPos(WorkerW) failed".into(),
             ));
         }
+        tracing::info!(hwnd = hwnd_raw, workerw = ?workerw, rel_x, rel_y, width, height, "Attached live host to desktop");
     }
     Ok(())
 }
