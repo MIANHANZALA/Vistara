@@ -8,6 +8,7 @@ import Button from '../components/ui/Button'
 import EmptyState from '../components/ui/EmptyState'
 import Segmented from '../components/ui/Segmented'
 import { Panel, PanelHeader } from '../components/ui/Surface'
+import WallpaperMedia from '../components/wallpaper/WallpaperMedia'
 
 export default function DownloadsView() {
   const {
@@ -32,8 +33,9 @@ export default function DownloadsView() {
   const maxCacheMb = settings.maxCacheGb * 1024
   const pct = Math.min(100, Math.round((cacheUsedMb / maxCacheMb) * 100))
 
+  const remoteCached = cached.filter((c) => !c.key.startsWith('imported:'))
   const visibleCache =
-    cacheFilter === 'all' ? cached : cached.filter((c) => c.quality === cacheFilter)
+    cacheFilter === 'all' ? remoteCached : remoteCached.filter((c) => c.quality === cacheFilter)
 
   const findWp = (id: string) =>
     catalogItems.find((w) => w.id === id) ?? WALLPAPERS.find((w) => w.id === id)
@@ -189,7 +191,7 @@ export default function DownloadsView() {
       <Panel>
         <PanelHeader
           eyebrow="Available Offline"
-          title={`Cached Files (${cached.length})`}
+          title={`Cached Files (${remoteCached.length})`}
           action={
             <Segmented
               size="sm"
@@ -234,7 +236,7 @@ export default function DownloadsView() {
                         style={{ background: wp?.fallbackGradient ?? '#151820' }}
                       >
                         {wp && (
-                          <img src={wp.imageUrl} alt={wp.title} className="size-full object-cover" />
+                          <WallpaperMedia wallpaper={wp} mode="thumb" />
                         )}
                       </div>
                       <div>

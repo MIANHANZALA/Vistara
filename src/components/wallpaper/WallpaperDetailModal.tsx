@@ -30,6 +30,7 @@ import QualitySelector, { estimateCustomSizeMb } from '../ui/QualitySelector'
 import Segmented from '../ui/Segmented'
 import Select from '../ui/Select'
 import Switch from '../ui/Switch'
+import WallpaperMedia, { isLocalWallpaper } from './WallpaperMedia'
 import { cn } from '../../lib/cn'
 
 export default function WallpaperDetailModal() {
@@ -44,6 +45,7 @@ export default function WallpaperDetailModal() {
     isCached,
     getActiveDownload,
     downloadAndApply,
+    applyLocalWallpaper,
     applyCachedWallpaper,
     getCustomization,
     saveCustomization,
@@ -85,6 +87,7 @@ export default function WallpaperDetailModal() {
   if (!selectedWallpaper) return null
 
   const wp = selectedWallpaper
+  const isLocal = isLocalWallpaper(wp)
   const isFav = favorites.includes(wp.id)
   const cached = isCached(wp.id, quality, customSpec)
   const activeDl = getActiveDownload(wp.id)
@@ -99,6 +102,16 @@ export default function WallpaperDetailModal() {
   ]
 
   const handlePrimaryAction = () => {
+    if (isLocal) {
+      applyLocalWallpaper(wp, quality, customSpec, monitorTarget, {
+        fitMode,
+        volume: studio.volume,
+        muted: studio.muted,
+        speed: studio.speed,
+        mouseInteractive: studio.mouseInteractive,
+      })
+      return
+    }
     if (cached) {
       applyCachedWallpaper(wp.id, quality, customSpec, monitorTarget, fitMode)
     } else {
@@ -149,14 +162,16 @@ export default function WallpaperDetailModal() {
           className="relative flex min-h-[340px] flex-col justify-between overflow-hidden bg-black/50 lg:min-h-[560px]"
           style={{ background: wp.fallbackGradient }}
         >
-          <img
-            src={wp.imageUrl}
-            alt={wp.title}
-            style={{ filter: previewFilter }}
-            className={cn(
-              'absolute inset-0 size-full object-cover transition-[filter] duration-150',
-              wp.kind === 'live' && !globalPlaybackPaused && 'live-ambient-motion'
-            )}
+          <WallpaperMedia
+            wallpaper={wp}
+            mode="detail"
+            fitMode={fitMode}
+            filter={previewFilter}
+            muted={studio.muted}
+            volume={studio.volume}
+            speed={studio.speed}
+            globalPlaybackPaused={globalPlaybackPaused}
+            className="absolute inset-0 transition-[filter] duration-150"
           />
 
           {studio.overlayText.trim() && (
@@ -180,10 +195,20 @@ export default function WallpaperDetailModal() {
                   STATIC · {wp.nativeResolution}
                 </Badge>
               )}
-              {cached && (
+              {cached && !isLocal && (
                 <Badge tone="ok" className="border-ok/40 bg-black/60">
                   <Check className="size-3" />
                   CACHED
+                </Badge>
+              )}
+              {isLocal && (
+                <Badge tone="info" className="border-info/40 bg-black/60">
+                  LOCAL
+                </Badge>
+              )}
+              {wp.fileMissing && (
+                <Badge tone="warn" className="border-amber-400/50 bg-black/70 text-amber-200">
+                  FILE MISSING
                 </Badge>
               )}
             </div>
@@ -596,10 +621,18 @@ export default function WallpaperDetailModal() {
                 variant="primary"
                 size="lg"
                 magnetic
+                disabled={Boolean(wp.fileMissing)}
                 onClick={handlePrimaryAction}
                 className="w-full"
               >
-                {cached ? (
+                {wp.fileMissing ? (
+                  <>Local File Missing</>
+                ) : isLocal ? (
+                  <>
+                    <Play className="size-4" />
+                    Apply to Desktop
+                  </>
+                ) : cached ? (
                   <>
                     <Play className="size-4" />
                     Apply {formatQualityLabel(quality, customSpec)} Now

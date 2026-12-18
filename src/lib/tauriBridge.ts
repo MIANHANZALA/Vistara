@@ -81,6 +81,51 @@ export async function refreshMonitors(): Promise<MonitorConfig[] | null> {
   return invokeSafe<MonitorConfig[]>('refresh_monitors')
 }
 
+export type ApplyWallpaperResult =
+  | { ok: true; status: EngineStatusDTO }
+  | { ok: false; error: string }
+
+export async function applyWallpaperToEngineDetailed(params: {
+  wallpaper: Wallpaper
+  monitorId: string | null
+  quality: QualityTier
+  customSpec: CustomQualitySpec
+  fitMode: FitMode
+  filePath?: string
+  volume?: number
+  muted?: boolean
+  speed?: number
+  mouseInteractive?: boolean
+}): Promise<ApplyWallpaperResult | null> {
+  if (!isTauriRuntime()) return null
+  try {
+    const { invoke } = await import('@tauri-apps/api/core')
+    const status = await invoke<EngineStatusDTO>('apply_wallpaper', {
+      request: {
+        wallpaperId: params.wallpaper.id,
+        monitorId: params.monitorId,
+        quality: params.quality,
+        customSpec: params.quality === 'custom' ? params.customSpec : null,
+        fitMode: params.fitMode,
+        isLive: params.wallpaper.kind === 'live',
+        liveRenderer: params.wallpaper.liveRenderer ?? null,
+        shaderPreset: params.wallpaper.shaderPreset ?? null,
+        filePath: params.filePath ?? null,
+        imageUrl: params.wallpaper.imageUrl,
+        volume: params.volume ?? null,
+        muted: params.muted ?? null,
+        speed: params.speed ?? null,
+        mouseInteractive: params.mouseInteractive ?? null,
+      },
+    })
+    return { ok: true, status }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    console.warn('[tauriBridge] apply_wallpaper failed:', message)
+    return { ok: false, error: message }
+  }
+}
+
 export async function applyWallpaperToEngine(params: {
   wallpaper: Wallpaper
   monitorId: string | null
@@ -93,24 +138,8 @@ export async function applyWallpaperToEngine(params: {
   speed?: number
   mouseInteractive?: boolean
 }): Promise<EngineStatusDTO | null> {
-  return invokeSafe<EngineStatusDTO>('apply_wallpaper', {
-    request: {
-      wallpaperId: params.wallpaper.id,
-      monitorId: params.monitorId,
-      quality: params.quality,
-      customSpec: params.quality === 'custom' ? params.customSpec : null,
-      fitMode: params.fitMode,
-      isLive: params.wallpaper.kind === 'live',
-      liveRenderer: params.wallpaper.liveRenderer ?? null,
-      shaderPreset: params.wallpaper.shaderPreset ?? null,
-      filePath: params.filePath ?? null,
-      imageUrl: params.wallpaper.imageUrl,
-      volume: params.volume ?? null,
-      muted: params.muted ?? null,
-      speed: params.speed ?? null,
-      mouseInteractive: params.mouseInteractive ?? null,
-    },
-  })
+  const res = await applyWallpaperToEngineDetailed(params)
+  return res?.ok ? res.status : null
 }
 
 export async function setEnginePlaybackPaused(paused: boolean): Promise<EngineStatusDTO | null> {

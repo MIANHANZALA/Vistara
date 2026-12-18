@@ -92,6 +92,8 @@ export interface ImportedWallpaperRecord {
   sizeBytes: number
   sha256: string
   createdAt: number
+  thumbnailPath?: string | null
+  fileExists?: boolean
 }
 
 export interface Wallpaper {
@@ -118,6 +120,11 @@ export interface Wallpaper {
   tags: string[]
   sizesMb: Record<Exclude<QualityTier, 'custom'>, number>
   provider?: 'vistara-open' | 'wallhaven' | string
+  sourceType?: 'local' | 'remote'
+  localFilePath?: string
+  thumbnailUrl?: string
+  mimeType?: string
+  fileMissing?: boolean
 }
 
 export interface Collection {

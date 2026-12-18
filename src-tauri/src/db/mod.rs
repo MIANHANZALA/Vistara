@@ -40,6 +40,10 @@ pub struct ImportedWallpaperRecord {
     pub size_bytes: u64,
     pub sha256: String,
     pub created_at: i64,
+    #[serde(default)]
+    pub thumbnail_path: Option<String>,
+    #[serde(default)]
+    pub file_exists: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,6 +163,8 @@ impl Database {
                     size_bytes: r.get::<_, i64>(7)?.max(0) as u64,
                     sha256: r.get(8)?,
                     created_at: r.get(9)?,
+                    thumbnail_path: None,
+                    file_exists: false,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -171,6 +177,9 @@ impl Database {
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<Result<std::collections::HashSet<_>, _>>()?;
         Ok(ids)
+    }
+    pub fn get_imported_wallpaper(&self, id: &str) -> VistaraResult<Option<ImportedWallpaperRecord>> {
+        Ok(self.list_imported_wallpapers()?.into_iter().find(|rec| rec.id == id))
     }
     pub fn is_imported_wallpaper(&self, wallpaper_id: &str) -> VistaraResult<bool> {
         let conn = self.conn.lock().expect("db mutex poisoned");
@@ -853,6 +862,8 @@ mod tests {
             size_bytes: 500,
             sha256: "imported-sha".into(),
             created_at: 1,
+            thumbnail_path: None,
+            file_exists: true,
         };
         db.insert_imported_wallpaper(&imported).unwrap();
         for (key, id, path) in [

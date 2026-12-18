@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::io::{Read, Seek, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
@@ -86,6 +86,10 @@ pub fn import_local_wallpaper(
         size_bytes: total,
         sha256: hex::encode(hasher.finalize()),
         created_at: chrono::Utc::now().timestamp(),
+        thumbnail_path: if kind == "static" {
+            generate_image_thumbnail(&target, &library_root.join("thumbs"), &id)
+        } else { None },
+        file_exists: true,
     };
     if let Err(err) = db.insert_imported_wallpaper(&record) {
         let _ = fs::remove_file(&target);
@@ -111,15 +115,38 @@ pub fn import_local_wallpaper(
     Ok(record)
 }
 
+pub fn generate_image_thumbnail(image_path: &Path, thumbs_dir: &Path, id: &str) -> Option<String> {
+    let result = (|| -> Result<PathBuf, Box<dyn std::error::Error>> {
+        fs::create_dir_all(thumbs_dir)?;
+        let image = image::open(image_path)?;
+        let thumbnail = image.thumbnail(640, 400);
+        let target = thumbs_dir.join(format!("{id}.jpg"));
+        thumbnail.save_with_format(&target, image::ImageFormat::Jpeg)?;
+        Ok(target)
+    })();
+    result.ok().map(|p| p.to_string_lossy().into_owned())
+}
+
+pub fn resolve_imported_metadata(rec: &mut ImportedWallpaperRecord, library_root: &Path) {
+    rec.file_exists = Path::new(&rec.file_path).is_file();
+    if rec.kind == "static" && rec.file_exists {
+        let thumbnail = library_root.join("thumbs").join(format!("{}.jpg", rec.id));
+        rec.thumbnail_path = if thumbnail.is_file() {
+            Some(thumbnail.to_string_lossy().into_owned())
+        } else {
+            generate_image_thumbnail(Path::new(&rec.file_path), &library_root.join("thumbs"), &rec.id)
+        };
+    } else {
+        rec.thumbnail_path = None;
+    }
+}
+
 pub fn remove_imported_wallpaper(
     db: &Database,
     id: &str,
     library_root: &Path,
 ) -> VistaraResult<()> {
-    let Some(record) = db
-        .list_imported_wallpapers()?
-        .into_iter()
-        .find(|r| r.id == id)
+    let Some(record) = db.get_imported_wallpaper(id)?
     else {
         return Err(VistaraError::NotFound(id.into()));
     };
@@ -127,13 +154,17 @@ pub fn remove_imported_wallpaper(
         .canonicalize()
         .unwrap_or_else(|_| library_root.to_path_buf());
     let path = Path::new(&record.file_path);
-    let canonical = path.canonicalize().map_err(VistaraError::Io)?;
-    if !canonical.starts_with(&root) {
+    if path.exists() {
+        let canonical = path.canonicalize().map_err(VistaraError::Io)?;
+        if !canonical.starts_with(&root) {
         return Err(VistaraError::Security(
             "Imported file is outside Vistara's library".into(),
         ));
+        }
+        fs::remove_file(canonical)?;
     }
-    fs::remove_file(canonical)?;
+    let thumbnail = library_root.join("thumbs").join(format!("{id}.jpg"));
+    if thumbnail.exists() { let _ = fs::remove_file(thumbnail); }
     db.delete_imported_wallpaper(id)?;
     Ok(())
 }
@@ -156,6 +187,8 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let rec = import_local_wallpaper(&db, &src, &root.join("library")).unwrap();
         assert_eq!((rec.width, rec.height), (3, 2));
+        assert!(rec.file_exists);
+        assert!(rec.thumbnail_path.as_ref().is_some_and(|p| Path::new(p).is_file()));
         assert!(src.exists());
         assert_eq!(db.list_imported_wallpapers().unwrap().len(), 1);
         let _ = fs::remove_dir_all(root);
@@ -184,10 +217,60 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let lib = root.join("library");
         let rec = import_local_wallpaper(&db, &src, &lib).unwrap();
+        let thumbnail = rec.thumbnail_path.clone().unwrap();
         remove_imported_wallpaper(&db, &rec.id, &lib).unwrap();
         assert!(src.exists());
         assert!(!Path::new(&rec.file_path).exists());
+        assert!(!Path::new(&thumbnail).exists());
         assert!(db.list_imported_wallpapers().unwrap().is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn imports_valid_mp4_as_live() {
+        let root = temp_dir();
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("source.mp4");
+        File::create(&src).unwrap().write_all(b"\0\0\0\x18ftypisom").unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let rec = import_local_wallpaper(&db, &src, &root.join("library")).unwrap();
+        assert_eq!(rec.kind, "live");
+        assert!(rec.file_exists);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn missing_managed_file_resolves_false_and_removes_record() {
+        let root = temp_dir();
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("source.png");
+        image::DynamicImage::new_rgb8(2, 2).save(&src).unwrap();
+        let lib = root.join("library");
+        let db = Database::open_in_memory().unwrap();
+        let mut rec = import_local_wallpaper(&db, &src, &lib).unwrap();
+        fs::remove_file(&rec.file_path).unwrap();
+        crate::library::resolve_imported_metadata(&mut rec, &lib);
+        assert!(!rec.file_exists);
+        remove_imported_wallpaper(&db, &rec.id, &lib).unwrap();
+        assert!(db.get_imported_wallpaper(&rec.id).unwrap().is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cache_operations_preserve_imported_file() {
+        let root = temp_dir();
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("source.png");
+        image::DynamicImage::new_rgb8(2, 2).save(&src).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let rec = import_local_wallpaper(&db, &src, &root.join("library")).unwrap();
+        let key = format!("imported:{}", rec.id);
+        db.prune_cache_to_limit(0, &[]).unwrap();
+        assert!(Path::new(&rec.file_path).is_file());
+        db.delete_cache_entry(&key).unwrap();
+        assert!(Path::new(&rec.file_path).is_file());
+        db.verify_cache_integrity().unwrap();
+        assert!(Path::new(&rec.file_path).is_file());
         let _ = fs::remove_dir_all(root);
     }
 }

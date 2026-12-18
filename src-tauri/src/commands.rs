@@ -54,10 +54,13 @@ pub fn import_local_wallpaper(
 pub fn list_imported_wallpapers(
     state: State<'_, AppState>,
 ) -> Result<Vec<ImportedWallpaperRecord>, String> {
-    state
+    let mut records = state
         .db
         .list_imported_wallpapers()
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let library = app_data_root().join("library");
+    for rec in &mut records { crate::library::resolve_imported_metadata(rec, &library); }
+    Ok(records)
 }
 
 #[tauri::command]
@@ -299,6 +302,39 @@ pub async fn start_download(
     target_monitor_id: String,
     auto_apply: bool,
 ) -> Result<String, String> {
+    if wallpaper.provider == "local-import" || state.db.is_imported_wallpaper(&wallpaper.id).unwrap_or(false) {
+        let mut rec = state.db.get_imported_wallpaper(&wallpaper.id).map_err(|e| e.to_string())?
+            .ok_or_else(|| "Imported wallpaper record was not found".to_string())?;
+        crate::library::resolve_imported_metadata(&mut rec, &app_data_root().join("library"));
+        if !rec.file_exists { return Err(format!("Imported wallpaper file is missing: {}", rec.file_path)); }
+        if auto_apply {
+            let cfg = state.config.lock().map_err(|_| "Config lock poisoned")?.clone();
+            let preserved_fit_mode = {
+                let guard = state
+                    .engine
+                    .inner
+                    .lock()
+                    .map_err(|_| "Engine lock poisoned")?;
+                let key = if target_monitor_id == "all" {
+                    guard.detected.first().map(|m| m.id.as_str())
+                } else {
+                    Some(target_monitor_id.as_str())
+                };
+                key.and_then(|id| guard.configs.get(id))
+                    .map(|c| FitMode::parse(&c.fit_mode))
+                    .unwrap_or(FitMode::Fill)
+            };
+            let req = ApplyWallpaperRequest {
+                wallpaper_id: rec.id, monitor_id: if target_monitor_id == "all" { None } else { Some(target_monitor_id) },
+                quality, custom_spec, fit_mode: preserved_fit_mode, is_live: rec.kind == "live",
+                live_renderer: if rec.kind == "live" { Some("video".into()) } else { None },
+                shader_preset: None, file_path: Some(rec.file_path), image_url: None,
+                volume: Some(cfg.volume), muted: Some(cfg.muted), speed: Some(1.0), mouse_interactive: Some(true),
+            };
+            state.engine.apply(&app, &state.db, &cfg, req).map_err(|e| e.to_string())?;
+        }
+        return Ok("local-applied".into());
+    }
     let cfg = state
         .config
         .lock()
@@ -686,6 +722,18 @@ pub fn advance_active_playlist(
             mouse_interactive: Some(true),
         };
         let _ = state.engine.apply(&app, &state.db, &cfg, req);
+    } else if let Some(mut rec) = state.db.get_imported_wallpaper(&next_id).map_err(|e| e.to_string())? {
+        crate::library::resolve_imported_metadata(&mut rec, &app_data_root().join("library"));
+        if rec.file_exists {
+            let req = ApplyWallpaperRequest {
+                wallpaper_id: rec.id, monitor_id: None, quality: cfg.default_quality,
+                custom_spec: Some(cfg.custom_quality_spec.clone()), fit_mode: FitMode::Fill,
+                is_live: rec.kind == "live", live_renderer: if rec.kind == "live" { Some("video".into()) } else { None },
+                shader_preset: None, file_path: Some(rec.file_path), image_url: None,
+                volume: Some(cfg.volume), muted: Some(cfg.muted), speed: Some(1.0), mouse_interactive: Some(true),
+            };
+            let _ = state.engine.apply(&app, &state.db, &cfg, req);
+        }
     }
 
     Ok(Some(next_id))
@@ -835,6 +883,8 @@ mod cache_clear_tests {
             size_bytes: 8,
             sha256: "x".into(),
             created_at: 1,
+            thumbnail_path: None,
+            file_exists: true,
         })
         .unwrap();
         for (key, wallpaper_id, path) in [

@@ -9,6 +9,7 @@ import QualitySelector from '../components/ui/QualitySelector'
 import Select from '../components/ui/Select'
 import Switch from '../components/ui/Switch'
 import { Panel, PanelHeader } from '../components/ui/Surface'
+import WallpaperMedia, { isLocalWallpaper } from '../components/wallpaper/WallpaperMedia'
 import { cn } from '../lib/cn'
 
 export default function MonitorsView() {
@@ -17,6 +18,7 @@ export default function MonitorsView() {
     refreshMonitors,
     updateMonitor,
     downloadAndApply,
+    applyLocalWallpaper,
     catalogItems,
     settings,
     updateSettings,
@@ -215,10 +217,12 @@ export default function MonitorsView() {
                 className="group relative aspect-[16/9] cursor-pointer overflow-hidden rounded-2xl border border-line"
                 style={{ background: activeWp.fallbackGradient }}
               >
-                <img
-                  src={activeWp.imageUrl}
-                  alt={activeWp.title}
-                  className="size-full object-cover transition-transform duration-500 group-hover:scale-105"
+                <WallpaperMedia
+                  wallpaper={activeWp}
+                  mode="thumb"
+                  fitMode={selectedMonitor.fitMode}
+                  globalPlaybackPaused={globalPlaybackPaused}
+                  className="transition-transform duration-500 group-hover:scale-105"
                 />
                 <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent" />
                 <div className="absolute inset-x-3.5 bottom-3 flex items-end justify-between">
@@ -272,7 +276,13 @@ export default function MonitorsView() {
                   onChange={(tier: QualityTier) => {
                     const spec = selectedMonitor.customSpec ?? settings.customQualitySpec
                     updateMonitor(selectedMonitor.id, { activeQuality: tier, customSpec: spec })
-                    downloadAndApply(activeWp, tier, spec, selectedMonitor.id)
+                    if (isLocalWallpaper(activeWp)) {
+                      applyLocalWallpaper(activeWp, tier, spec, selectedMonitor.id, {
+                        fitMode: selectedMonitor.fitMode,
+                      })
+                    } else {
+                      downloadAndApply(activeWp, tier, spec, selectedMonitor.id)
+                    }
                   }}
                   customSpec={selectedMonitor.customSpec ?? settings.customQualitySpec}
                   onCustomChange={(spec) =>

@@ -3,6 +3,7 @@ import { useState } from 'react'
 import { useVistara } from '../../state/VistaraContext'
 import type { Wallpaper } from '../../types/vistara'
 import Badge from '../ui/Badge'
+import WallpaperMedia, { isLocalWallpaper } from './WallpaperMedia'
 import { cn } from '../../lib/cn'
 
 interface WallpaperCardProps {
@@ -24,7 +25,7 @@ export default function WallpaperCard({ wallpaper }: WallpaperCardProps) {
   } = useVistara()
 
   const [hovered, setHovered] = useState(false)
-  const isLocalImport = wallpaper.provider === 'local-import'
+  const isLocalImport = isLocalWallpaper(wallpaper)
   const isFav = favorites.includes(wallpaper.id)
   const activeDl = getActiveDownload(wallpaper.id)
   const cachedDefault = isCached(
@@ -56,14 +57,12 @@ export default function WallpaperCard({ wallpaper }: WallpaperCardProps) {
         className="relative aspect-[16/10] w-full overflow-hidden"
         style={{ background: wallpaper.fallbackGradient }}
       >
-        <img
-          src={wallpaper.imageUrl}
-          alt={wallpaper.title}
-          loading="lazy"
-          className={cn(
-            'size-full object-cover transition-transform duration-700 ease-brand group-hover:scale-105',
-            wallpaper.kind === 'live' && hovered && !globalPlaybackPaused && 'live-ambient-motion'
-          )}
+        <WallpaperMedia
+          wallpaper={wallpaper}
+          mode="card"
+          hovered={hovered}
+          globalPlaybackPaused={globalPlaybackPaused}
+          className="transition-transform duration-700 ease-brand group-hover:scale-105"
         />
 
         {/* Top Badges */}
@@ -154,16 +153,27 @@ export default function WallpaperCard({ wallpaper }: WallpaperCardProps) {
 
         <button
           type="button"
+          disabled={Boolean(wallpaper.fileMissing)}
           onClick={handleQuickApply}
           className={cn(
-            'inline-flex h-7.5 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] font-semibold transition-all duration-200',
-            cachedDefault
+            'inline-flex h-7.5 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] font-semibold transition-all duration-200 disabled:cursor-not-allowed disabled:opacity-50',
+            isLocalImport || cachedDefault
               ? 'border-line-2 bg-raised text-fg hover:border-[var(--g-chip-border)]'
               : 'border-line-2 bg-bg/80 text-fg-2 hover:border-[var(--g-ghost-border)] hover:text-fg'
           )}
-          title={cachedDefault ? 'Apply cached wallpaper' : 'Download and apply'}
+          title={
+            wallpaper.fileMissing
+              ? 'Local wallpaper file is missing'
+              : isLocalImport
+                ? 'Apply local wallpaper to desktop'
+                : cachedDefault
+                  ? 'Apply cached wallpaper'
+                  : 'Download and apply'
+          }
         >
-          {cachedDefault ? (
+          {wallpaper.fileMissing ? (
+            <>Missing</>
+          ) : isLocalImport || cachedDefault ? (
             <>
               <Play className="size-3" />
               Apply

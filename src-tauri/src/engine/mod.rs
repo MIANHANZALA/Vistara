@@ -84,6 +84,7 @@ pub struct LiveHostPayload {
     pub monitor_id: String,
     pub wallpaper_id: String,
     pub renderer: String,
+    pub fit_mode: String,
     pub preset: String,
     pub media_url: Option<String>,
     pub paused: bool,
@@ -408,8 +409,18 @@ impl WallpaperEngine {
         app: &AppHandle,
         db: &Database,
         cfg: &AppConfig,
-        req: ApplyWallpaperRequest,
+        mut req: ApplyWallpaperRequest,
     ) -> VistaraResult<EngineStatus> {
+        if let Some(rec) = db.get_imported_wallpaper(&req.wallpaper_id)? {
+            req.file_path = Some(rec.file_path.clone());
+            req.is_live = rec.kind == "live";
+            if req.live_renderer.is_none() {
+                req.live_renderer = if req.is_live { Some("video".into()) } else { None };
+            }
+            if !Path::new(&rec.file_path).is_file() {
+                return Err(crate::error::VistaraError::NotFound(format!("Imported wallpaper file is missing: {}", rec.file_path)));
+            }
+        }
         let targets: Vec<DetectedMonitor> = {
             let guard = self.inner.lock().expect("engine mutex poisoned");
             guard
@@ -469,6 +480,7 @@ impl WallpaperEngine {
                     monitor_id: m.id.clone(),
                     wallpaper_id: req.wallpaper_id.clone(),
                     renderer: renderer.clone(),
+                    fit_mode: req.fit_mode.as_str().to_string(),
                     preset: preset.clone(),
                     media_url: req.file_path.clone().or_else(|| req.image_url.clone()),
                     paused: {
@@ -751,6 +763,7 @@ impl WallpaperEngine {
                 payload.paused = paused_global || cfg.paused;
                 payload.volume = cfg.volume;
                 payload.fps = cfg.fps_override.unwrap_or(payload.fps);
+                payload.fit_mode = cfg.fit_mode;
             }
             (
                 payload.clone(),
@@ -907,7 +920,7 @@ mod tests {
             let mut guard = engine.inner.lock().unwrap();
             guard.attached_hwnds.insert("monitor".into(), 1);
             guard.live_payloads.insert("monitor".into(), super::LiveHostPayload {
-                monitor_id: "monitor".into(), wallpaper_id: "wallpaper".into(), renderer: "sysmon".into(), preset: "".into(), media_url: None,
+                monitor_id: "monitor".into(), wallpaper_id: "wallpaper".into(), renderer: "sysmon".into(), fit_mode: "fill".into(), preset: "".into(), media_url: None,
                 paused: false, fps: 30, render_scale: 1.0, volume: 0.0, muted: true, speed: 1.0, mouse_interactive: false,
                 cpu_usage_pct: 0.0, memory_used_mb: 0, memory_total_mb: 0, blur_px: 0.0, brightness: 1.0, contrast: 1.0,
                 saturation: 1.0, hue_deg: 0, parallax_strength: 0.0, particle_count: 0, overlay_text: String::new(), overlay_opacity: 0.0,

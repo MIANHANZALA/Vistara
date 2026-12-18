@@ -4,6 +4,8 @@ import { filterWallpapers } from '../filterWallpapers'
 import { estimateCustomSizeMb } from '../../components/ui/QualitySelector'
 import { defaultCustomization, formatQualityLabel, makeCacheKey } from '../../state/VistaraContext'
 import { computeDropdownPosition } from '../../components/ui/Select'
+import { isLocalWallpaper } from '../../components/wallpaper/WallpaperMedia'
+import type { QualityTier } from '../../types/vistara'
 
 describe('Vistara core frontend helpers', () => {
   it('filters wallpapers by kind, aspect ratio, and query', () => {
@@ -84,5 +86,13 @@ describe('Vistara core frontend helpers', () => {
     )
     expect(nearBottom.openUpward).toBe(true)
     expect(nearBottom.left).toBeLessThanOrEqual(1280 - nearBottom.minWidth - 8)
+  })
+
+  it('distinguishes local imported wallpapers from remote catalog wallpapers', () => {
+    expect(isLocalWallpaper({ sourceType: 'local', provider: 'local-import' })).toBe(true)
+    expect(isLocalWallpaper({ provider: 'local-import' })).toBe(true)
+    expect(isLocalWallpaper({ sourceType: 'remote', provider: 'vistara-open' })).toBe(false)
+    expect(isLocalWallpaper({ provider: 'wallhaven' })).toBe(false)
+    expect(formatQualityLabel('original' as QualityTier)).toBe('Original')
   })
 })

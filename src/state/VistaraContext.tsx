@@ -13,6 +13,7 @@ import { estimateCustomSizeMb } from '../components/ui/QualitySelector'
 import {
   advanceActivePlaylistIPC,
   applyWallpaperToEngine,
+  applyWallpaperToEngineDetailed,
   clearAllCacheIPC,
   clearUnusedCacheIPC,
   deleteCacheItemIPC,
@@ -54,6 +55,7 @@ import {
   updateMonitorConfigIPC,
   verifyCacheIntegrityIPC,
 } from '../lib/tauriBridge'
+import { isLocalWallpaper } from '../components/wallpaper/WallpaperMedia'
 import type {
   AppSettings,
   AutomationSchedule,
@@ -196,6 +198,9 @@ export function formatQualityLabel(
   quality: QualityTier,
   customSpec?: CustomQualitySpec
 ): string {
+  if ((quality as string) === 'original') {
+    return 'Original'
+  }
   switch (quality) {
     case 'live-1080':
       return 'Live 1080'
@@ -205,6 +210,8 @@ export function formatQualityLabel(
       return '4K'
     case 'custom':
       return customSpec ? `Custom ${customSpec.width}×${customSpec.height}` : 'Custom'
+    default:
+      return String(quality)
   }
 }
 
@@ -238,6 +245,13 @@ interface VistaraContextValue {
   isCached: (wallpaperId: string, quality: QualityTier, customSpec?: CustomQualitySpec) => boolean
   getActiveDownload: (wallpaperId: string) => DownloadItem | undefined
   downloadAndApply: (
+    wallpaper: Wallpaper,
+    quality: QualityTier,
+    customSpec: CustomQualitySpec,
+    monitorTarget?: string | 'all',
+    options?: { fitMode?: FitMode; volume?: number; muted?: boolean; speed?: number; mouseInteractive?: boolean }
+  ) => void
+  applyLocalWallpaper: (
     wallpaper: Wallpaper,
     quality: QualityTier,
     customSpec: CustomQualitySpec,
@@ -335,7 +349,8 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const mapImportedRecord = useCallback(async (rec: ImportedWallpaperRecord): Promise<Wallpaper> => {
-    const assetUrl = await toAssetUrl(rec.filePath)
+    const mediaUrl = await toAssetUrl(rec.filePath)
+    const thumbnailUrl = rec.thumbnailPath ? await toAssetUrl(rec.thumbnailPath) : undefined
     const mb = Math.max(1, Math.round(rec.sizeBytes / (1024 * 1024)))
     const res = `${rec.width}×${rec.height}`
     const ratio =
@@ -352,8 +367,13 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
       liveRenderer: rec.kind === 'live' ? 'video' : undefined,
       category: 'Minimal',
       collectionIds: [],
-      imageUrl: assetUrl,
-      sourceUrls: { 'live-1080': rec.filePath, '2k': rec.filePath, '4k': rec.filePath },
+      imageUrl: mediaUrl,
+      thumbnailUrl,
+      localFilePath: rec.filePath,
+      mimeType: rec.mimeType,
+      fileMissing: rec.fileExists === false,
+      sourceType: 'local',
+      featured: false,
       fallbackGradient: 'linear-gradient(135deg, #141821 0%, #242b38 100%)',
       aspectRatio: ratio,
       nativeResolution: res,
@@ -584,7 +604,10 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
       setFavorites((prev) => {
         const exists = prev.includes(wallpaperId)
         const next = exists ? prev.filter((id) => id !== wallpaperId) : [...prev, wallpaperId]
-        const wp = catalogItems.find((w) => w.id === wallpaperId) ?? WALLPAPERS.find((w) => w.id === wallpaperId)
+        const wp =
+          importedWallpapers.find((w) => w.id === wallpaperId) ??
+          catalogItems.find((w) => w.id === wallpaperId) ??
+          WALLPAPERS.find((w) => w.id === wallpaperId)
         pushToast(
           exists ? 'Removed from Favorites' : 'Saved to Favorites',
           wp?.title,
@@ -593,7 +616,84 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
         return next
       })
     },
-    [catalogItems, pushToast]
+    [catalogItems, importedWallpapers, pushToast]
+  )
+
+  const applyLocalWallpaper = useCallback(
+    (
+      wallpaper: Wallpaper,
+      quality: QualityTier,
+      customSpec: CustomQualitySpec,
+      monitorTarget: string | 'all' = targetMonitorId,
+      options?: { fitMode?: FitMode; volume?: number; muted?: boolean; speed?: number; mouseInteractive?: boolean }
+    ) => {
+      if (wallpaper.fileMissing) {
+        pushToast(
+          'Local wallpaper file is missing',
+          wallpaper.localFilePath ?? wallpaper.title,
+          'neutral'
+        )
+        return
+      }
+
+      const fitMode = options?.fitMode ?? 'fill'
+      const targetLabel =
+        monitorTarget === 'all'
+          ? 'All Monitors'
+          : monitors.find((m) => m.id === monitorTarget)?.name ?? 'Display'
+
+      if (isTauriRuntime()) {
+        void applyWallpaperToEngineDetailed({
+          wallpaper,
+          monitorId: monitorTarget === 'all' ? null : monitorTarget,
+          quality,
+          customSpec,
+          fitMode,
+          filePath: wallpaper.localFilePath,
+          volume: options?.volume ?? settings.volume,
+          muted: options?.muted ?? settings.muted,
+          speed: options?.speed ?? 1,
+          mouseInteractive: options?.mouseInteractive ?? true,
+        }).then((res) => {
+          if (!res || !res.ok) {
+            pushToast(
+              'Failed to apply local wallpaper',
+              res && !res.ok ? res.error : wallpaper.title
+            )
+            return
+          }
+          void fetchMonitors().then((mons) => {
+            if (mons && mons.length > 0) setMonitors(mons)
+          })
+          pushToast(
+            `Applied ${wallpaper.title}`,
+            `${formatQualityLabel(quality, customSpec)} · ${targetLabel}`,
+            'success'
+          )
+        })
+        return
+      }
+
+      setMonitors((prev) =>
+        prev.map((m) => {
+          const matches = monitorTarget === 'all' || m.id === monitorTarget
+          if (!matches) return m
+          return {
+            ...m,
+            activeWallpaperId: wallpaper.id,
+            activeQuality: quality,
+            customSpec: quality === 'custom' ? customSpec : undefined,
+            fitMode,
+          }
+        })
+      )
+      pushToast(
+        `Applied ${wallpaper.title}`,
+        `${formatQualityLabel(quality, customSpec)} · ${targetLabel}`,
+        'success'
+      )
+    },
+    [monitors, pushToast, settings.muted, settings.volume, targetMonitorId]
   )
 
   const applyCachedWallpaper = useCallback(
@@ -605,9 +705,21 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
       fitMode?: FitMode
     ) => {
       const wp =
+        importedWallpapers.find((w) => w.id === wallpaperId) ??
         catalogItems.find((w) => w.id === wallpaperId) ??
         WALLPAPERS.find((w) => w.id === wallpaperId)
       if (!wp) return
+
+      if (isLocalWallpaper(wp)) {
+        applyLocalWallpaper(
+          wp,
+          quality,
+          customSpec ?? settings.customQualitySpec,
+          monitorTarget,
+          { fitMode }
+        )
+        return
+      }
 
       const key = makeCacheKey(wallpaperId, quality, customSpec)
       const cacheEntry = cached.find((c) => c.key === key)
@@ -647,7 +759,18 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
         'success'
       )
     },
-    [cached, catalogItems, monitors, pushToast, settings.customQualitySpec, settings.muted, settings.volume, targetMonitorId]
+    [
+      applyLocalWallpaper,
+      cached,
+      catalogItems,
+      importedWallpapers,
+      monitors,
+      pushToast,
+      settings.customQualitySpec,
+      settings.muted,
+      settings.volume,
+      targetMonitorId,
+    ]
   )
 
   const isCached = useCallback(
@@ -676,6 +799,11 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
       monitorTarget: string | 'all' = targetMonitorId,
       options?: { fitMode?: FitMode; volume?: number; muted?: boolean; speed?: number; mouseInteractive?: boolean }
     ) => {
+      if (isLocalWallpaper(wallpaper)) {
+        applyLocalWallpaper(wallpaper, quality, customSpec, monitorTarget, options)
+        return
+      }
+
       if (isTauriRuntime()) {
         void startDownloadIPC({
           wallpaper,
@@ -684,7 +812,7 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
           targetMonitorId: monitorTarget,
           autoApply: true,
         }).then((res) => {
-          if (res === 'builtin-applied' || res === 'cached-applied') {
+          if (res === 'builtin-applied' || res === 'cached-applied' || res === 'local-applied') {
             void fetchMonitors().then((mons) => {
               if (mons && mons.length > 0) setMonitors(mons)
             })
@@ -740,7 +868,7 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
         'info'
       )
     },
-    [applyCachedWallpaper, cached, pushToast, targetMonitorId]
+    [applyCachedWallpaper, applyLocalWallpaper, cached, pushToast, targetMonitorId]
   )
 
   const applyRef = useRef(applyCachedWallpaper)
@@ -854,11 +982,11 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
       monitors.map((m) => makeCacheKey(m.activeWallpaperId, m.activeQuality, m.customSpec))
     )
     setCached((prev) => {
-      const kept = prev.filter((c) => activeKeys.has(c.key))
+      const kept = prev.filter((c) => c.key.startsWith('imported:') || activeKeys.has(c.key))
       const removedCount = prev.length - kept.length
       pushToast(
         removedCount > 0 ? `Cleared ${removedCount} unused cached item(s)` : 'No unused cache items',
-        'Active monitor wallpapers were preserved'
+        'Active monitor and local imported wallpapers were preserved'
       )
       return kept
     })
@@ -866,8 +994,8 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
 
   const clearAllCache = useCallback(() => {
     void clearAllCacheIPC()
-    setCached([])
-    pushToast('Cache cleared', 'All downloaded wallpaper files removed')
+    setCached((prev) => prev.filter((c) => c.key.startsWith('imported:')))
+    pushToast('Cache cleared', 'Remote downloaded cache removed; imported files preserved')
   }, [pushToast])
 
   const verifyCacheIntegrity = useCallback(async () => {
@@ -1101,6 +1229,10 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
         category: 'Minimal',
         collectionIds: [],
         imageUrl: url,
+        thumbnailUrl: isLive ? undefined : url,
+        sourceType: 'local',
+        fileMissing: false,
+        featured: false,
         fallbackGradient: 'linear-gradient(135deg, #141821 0%, #242b38 100%)',
         aspectRatio: '16:9',
         nativeResolution: '1920×1080',
@@ -1171,6 +1303,7 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
     isCached,
     getActiveDownload,
     downloadAndApply,
+    applyLocalWallpaper,
     applyCachedWallpaper,
     pauseDownload,
     resumeDownload,

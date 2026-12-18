@@ -27,6 +27,7 @@ interface LiveHostPayload {
   netRxKbps?: number
   netTxKbps?: number
   renderScale?: number
+  fitMode?: 'fill' | 'fit' | 'stretch' | 'center' | 'span'
 }
 
 const stageEl = document.getElementById('stage') as HTMLDivElement
@@ -68,6 +69,38 @@ let state: LiveHostPayload = {
   netRxKbps: 0,
   netTxKbps: 0,
   renderScale: 0.85,
+  fitMode: 'fill',
+}
+
+let convertFileSrcFn: ((filePath: string) => string) | null = null
+
+function resolveLiveMediaUrl(raw?: string): string | undefined {
+  if (!raw) return undefined
+  if (
+    raw.startsWith('http://') ||
+    raw.startsWith('https://') ||
+    raw.startsWith('asset:') ||
+    raw.startsWith('blob:') ||
+    raw.startsWith('data:')
+  ) {
+    return raw
+  }
+  return convertFileSrcFn ? convertFileSrcFn(raw) : raw
+}
+
+function mapObjectFit(fitMode?: LiveHostPayload['fitMode']): string {
+  switch (fitMode) {
+    case 'fit':
+      return 'contain'
+    case 'stretch':
+      return 'fill'
+    case 'center':
+      return 'none'
+    case 'fill':
+    case 'span':
+    default:
+      return 'cover'
+  }
 }
 
 const pointer = { x: 0.5, y: 0.5 }
@@ -344,18 +377,21 @@ function syncLayerVisibility() {
 
   resizeAll()
 
-  if (isPlugin && state.mediaUrl) {
-    if (pluginFrame.src !== state.mediaUrl) {
-      pluginFrame.src = state.mediaUrl
+  const resolvedMediaUrl = resolveLiveMediaUrl(state.mediaUrl)
+
+  if (isPlugin && resolvedMediaUrl) {
+    if (pluginFrame.src !== resolvedMediaUrl) {
+      pluginFrame.src = resolvedMediaUrl
     }
   } else if (pluginFrame.src && pluginFrame.src !== 'about:blank') {
     pluginFrame.src = 'about:blank'
   }
 
-  if (isVideo && state.mediaUrl) {
-    if (videoEl.src !== state.mediaUrl) {
-      videoEl.src = state.mediaUrl
+  if (isVideo && resolvedMediaUrl) {
+    if (videoEl.src !== resolvedMediaUrl) {
+      videoEl.src = resolvedMediaUrl
     }
+    videoEl.style.objectFit = mapObjectFit(state.fitMode)
     videoEl.muted = state.muted
     videoEl.volume = state.volume
     videoEl.playbackRate = state.speed
@@ -451,10 +487,11 @@ syncLayerVisibility()
 async function attachTauriListeners() {
   if (!('__TAURI_INTERNALS__' in window)) return
   try {
-    const [{ listen }, { invoke }] = await Promise.all([
+    const [{ listen }, { invoke, convertFileSrc }] = await Promise.all([
       import('@tauri-apps/api/event'),
       import('@tauri-apps/api/core'),
     ])
+    convertFileSrcFn = convertFileSrc
     const params = new URLSearchParams(window.location.search)
     const monitorId = params.get('monitor') || 'display-1'
     const initial = await invoke<LiveHostPayload | null>('get_live_host_payload', { monitorId })
