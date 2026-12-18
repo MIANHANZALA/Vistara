@@ -11,12 +11,12 @@ pub mod platform;
 pub mod playlists;
 pub mod plugins;
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{Emitter, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 use commands::AppState;
 use config::app_data_root;
@@ -25,6 +25,51 @@ use downloads::DownloadManager;
 use engine::WallpaperEngine;
 
 struct SystemEventsState(Mutex<Option<platform::SystemEventListenerHandle>>);
+
+struct AppLifecycleState {
+    explicit_quit: AtomicBool,
+    main_window_lock: Mutex<()>,
+}
+
+fn ensure_main_window(app: &AppHandle) -> Result<(), String> {
+    let lifecycle = app.state::<AppLifecycleState>();
+    let _guard = lifecycle
+        .main_window_lock
+        .lock()
+        .map_err(|_| "Main window lock poisoned".to_string())?;
+    if let Some(window) = app.get_webview_window("main") {
+        window.unminimize().map_err(|e| e.to_string())?;
+        window.show().map_err(|e| e.to_string())?;
+        window.set_focus().map_err(|e| e.to_string())?;
+    } else {
+        WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+            .title("Vistara")
+            .inner_size(1440.0, 900.0)
+            .min_inner_size(1080.0, 700.0)
+            .resizable(true)
+            .center()
+            .build()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn shutdown_system_events(app: &AppHandle) {
+    if let Some(events) = app.try_state::<SystemEventsState>() {
+        if let Ok(mut slot) = events.0.lock() {
+            if let Some(handle) = slot.as_mut() {
+                handle.shutdown();
+            }
+        }
+    }
+}
+
+fn teardown_app(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.engine.teardown_all_live_hosts(app);
+    }
+    shutdown_system_events(app);
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -60,7 +105,14 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(state)
+        .manage(AppLifecycleState {
+            explicit_quit: AtomicBool::new(false),
+            main_window_lock: Mutex::new(()),
+        })
         .setup(move |app| {
+            if !start_minimized {
+                ensure_main_window(app.handle()).map_err(std::io::Error::other)?;
+            }
             {
                 let st = app.state::<AppState>();
                 st.engine.inner.lock().unwrap().refresh_monitors(&st.db);
@@ -76,11 +128,6 @@ pub fn run() {
                 tokio::time::sleep(std::time::Duration::from_millis(400)).await;
                 startup_engine.restore_saved_wallpapers(&startup_app, &startup_db, &startup_cfg);
             });
-            if start_minimized {
-                if let Some(main) = app.get_webview_window("main") {
-                    let _ = main.hide();
-                }
-            }
             let show_item = MenuItem::with_id(app, "show", "Open Vistara", true, None::<&str>)?;
             let pause_item = MenuItem::with_id(
                 app,
@@ -92,23 +139,32 @@ pub fn run() {
             let quit_item = MenuItem::with_id(app, "quit", "Quit Vistara", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_item, &pause_item, &quit_item])?;
 
-            if let Some(icon) = app.default_window_icon().cloned() {
+            if let Some(icon) = app.default_window_icon().cloned().or_else(|| {
+                image::load_from_memory(include_bytes!("../icons/32x32.png"))
+                    .ok()
+                    .map(|icon| {
+                        let icon = icon.to_rgba8();
+                        let (width, height) = icon.dimensions();
+                        tauri::image::Image::new_owned(icon.into_raw(), width, height)
+                    })
+            }) {
                 let _ = TrayIconBuilder::new()
                     .icon(icon)
                     .menu(&menu)
                     .tooltip("Vistara — Open-Source Wallpaper Engine")
                     .on_menu_event(|app, event| match event.id.as_ref() {
                         "show" => {
-                            if let Some(win) = app.get_webview_window("main") {
-                                let _ = win.show();
-                                let _ = win.set_focus();
-                            }
-                            if let Some(st) = app.try_state::<AppState>() {
-                                let metrics = st.engine.inner.lock().map(|mut guard| guard.sample_metrics());
-                                if let Ok(metrics) = metrics {
-                                    let _ = app.emit("system://metrics", &metrics);
+                            let app_clone = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                if ensure_main_window(&app_clone).is_ok() {
+                                    if let Some(st) = app_clone.try_state::<AppState>() {
+                                        let metrics = st.engine.inner.lock().map(|mut guard| guard.sample_metrics());
+                                        if let Ok(metrics) = metrics {
+                                            let _ = app_clone.emit("system://metrics", &metrics);
+                                        }
+                                    }
                                 }
-                            }
+                            });
                         }
                         "toggle_pause" => {
                             let st = app.state::<AppState>();
@@ -121,9 +177,8 @@ pub fn run() {
                             let _ = app.emit("engine://pause-changed", next);
                         }
                         "quit" => {
-                            let st = app.state::<AppState>();
-                            st.engine.teardown_all_live_hosts(app);
-                            if let Some(events) = app.try_state::<SystemEventsState>() { if let Ok(mut slot) = events.0.lock() { if let Some(handle) = slot.as_mut() { handle.shutdown(); } } }
+                            app.state::<AppLifecycleState>().explicit_quit.store(true, Ordering::SeqCst);
+                            teardown_app(app);
                             app.exit(0);
                         }
                         _ => {}
@@ -309,10 +364,13 @@ pub fn run() {
                         .unwrap_or(false);
                     if minimize {
                         api.prevent_close();
-                        let _ = window.hide();
+                        let window = window.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = window.destroy();
+                        });
                     } else {
-                        app.state::<AppState>().engine.teardown_all_live_hosts(app);
-                        if let Some(events) = app.try_state::<SystemEventsState>() { if let Ok(mut slot) = events.0.lock() { if let Some(handle) = slot.as_mut() { handle.shutdown(); } } }
+                        app.state::<AppLifecycleState>().explicit_quit.store(true, Ordering::SeqCst);
+                        teardown_app(app);
                     }
                 }
             }
@@ -371,15 +429,38 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Vistara application")
         .run(|app, event| {
-            if matches!(event, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
-                if let Some(st) = app.try_state::<AppState>() {
-                    st.engine.teardown_all_live_hosts(app);
-                }
-                if let Some(events) = app.try_state::<SystemEventsState>() {
-                    if let Ok(mut slot) = events.0.lock() {
-                        if let Some(handle) = slot.as_mut() { handle.shutdown(); }
+            match event {
+                tauri::RunEvent::ExitRequested { code, api, .. } => {
+                    if code.is_none()
+                        && !app
+                            .state::<AppLifecycleState>()
+                            .explicit_quit
+                            .load(Ordering::SeqCst)
+                    {
+                        api.prevent_exit();
+                    } else {
+                        teardown_app(app);
                     }
                 }
+                tauri::RunEvent::Exit => teardown_app(app),
+                _ => {}
             }
         });
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::AppLifecycleState;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn explicit_quit_tracks_intent_to_exit() {
+        let state = AppLifecycleState {
+            explicit_quit: std::sync::atomic::AtomicBool::new(false),
+            main_window_lock: std::sync::Mutex::new(()),
+        };
+        assert!(!state.explicit_quit.load(Ordering::SeqCst));
+        state.explicit_quit.store(true, Ordering::SeqCst);
+        assert!(state.explicit_quit.load(Ordering::SeqCst));
+    }
 }

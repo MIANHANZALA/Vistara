@@ -23,7 +23,6 @@ export default function DiscoverView() {
     settings,
     setView,
     setSelectedCollectionId,
-    globalPlaybackPaused,
   } = useVistara()
 
   const featured = useMemo(
@@ -47,9 +46,7 @@ export default function DiscoverView() {
           <img
             src={featured.imageUrl}
             alt={featured.title}
-            className={`absolute inset-0 size-full object-cover ${
-              featured.kind === 'live' && !globalPlaybackPaused ? 'live-ambient-motion' : ''
-            }`}
+            className="absolute inset-0 size-full object-cover"
           />
           <div className="absolute inset-0 bg-gradient-to-r from-[#0b0d12]/92 via-[#0b0d12]/65 to-transparent" />
 

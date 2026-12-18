@@ -10,18 +10,7 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "windows": [
-      {
-        "label": "main",
-        "title": "Vistara",
-        "width": 1440,
-        "height": 900,
-        "minWidth": 1080,
-        "minHeight": 700,
-        "resizable": true,
-        "center": true
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": "default-src 'self' ipc: http://ipc.localhost; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' asset: https://asset.localhost http://asset.localhost data: https: http:; media-src 'self' asset: https://asset.localhost http://asset.localhost data: https: http:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' ipc: http://ipc.localhost https:; object-src 'none'; base-uri 'self'",
       "assetProtocol": {

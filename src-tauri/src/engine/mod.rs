@@ -391,17 +391,26 @@ fn drain_live_host_state(inner: &mut EngineInner) -> Vec<(String, isize)> {
     inner.attached_hwnds.drain().collect()
 }
 
-fn apply_saved_settings_to_payload(p: &mut LiveHostPayload, monitor: &MonitorConfigRecord, effective: &crate::config::EffectiveEngineConfig, fps_cap: u32) {
+fn apply_saved_settings_to_payload(
+    p: &mut LiveHostPayload,
+    monitor: &MonitorConfigRecord,
+    effective: &crate::config::EffectiveEngineConfig,
+    fps_cap: u32,
+) {
     if monitor.active_quality == QualityTier::Custom {
         if let Some(spec) = monitor.custom_spec.as_ref() {
-            let (fps, width, height) = custom_live_settings(monitor.active_quality, Some(spec), effective, fps_cap);
+            let (fps, width, height) =
+                custom_live_settings(monitor.active_quality, Some(spec), effective, fps_cap);
             p.fps = fps;
             p.target_width = width;
             p.target_height = height;
             return;
         }
     }
-    p.fps = monitor.fps_override.unwrap_or(fps_cap).min(effective.effective_fps);
+    p.fps = monitor
+        .fps_override
+        .unwrap_or(fps_cap)
+        .min(effective.effective_fps);
 }
 
 fn clear_monitor_wallpaper(db: &Database, inner: &mut EngineInner, id: &str) -> VistaraResult<()> {
@@ -448,40 +457,92 @@ impl WallpaperEngine {
         if let Some(error) = report.last_error.as_ref() {
             guard.last_lifecycle_error = Some(error.clone());
         }
-        guard.host_diagnostics.insert(report.monitor_id.clone(), report);
+        guard
+            .host_diagnostics
+            .insert(report.monitor_id.clone(), report);
     }
 
     pub fn get_runtime_diagnostics(&self) -> RuntimeDiagnostics {
         let (hosts, active_live_hosts, last_lifecycle_error) = {
             let guard = self.inner.lock().expect("engine mutex poisoned");
-            (guard.host_diagnostics.values().cloned().collect(), guard.attached_hwnds.len(), guard.last_lifecycle_error.clone())
+            (
+                guard.host_diagnostics.values().cloned().collect(),
+                guard.attached_hwnds.len(),
+                guard.last_lifecycle_error.clone(),
+            )
         };
         let mut sys = System::new();
-        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
-        let webview_process_count = sys.processes().values().filter(|p| p.name().to_string_lossy().eq_ignore_ascii_case("msedgewebview2.exe")).count();
-        RuntimeDiagnostics { hosts, active_live_hosts, webview_process_count, last_lifecycle_error }
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        let webview_process_count = sys
+            .processes()
+            .values()
+            .filter(|p| {
+                p.name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("msedgewebview2.exe")
+            })
+            .count();
+        RuntimeDiagnostics {
+            hosts,
+            active_live_hosts,
+            webview_process_count,
+            last_lifecycle_error,
+        }
     }
 
-    pub async fn apply_and_verify(&self, app: &AppHandle, db: &Database, cfg: &AppConfig, req: ApplyWallpaperRequest) -> VistaraResult<EngineStatus> {
+    pub async fn apply_and_verify(
+        &self,
+        app: &AppHandle,
+        db: &Database,
+        cfg: &AppConfig,
+        req: ApplyWallpaperRequest,
+    ) -> VistaraResult<EngineStatus> {
         let wallpaper_id = req.wallpaper_id.clone();
         let requested_monitor = req.monitor_id.clone();
-        let is_live = req.is_live || db.get_imported_wallpaper(&req.wallpaper_id)?.is_some_and(|r| r.kind == "live");
+        let is_live = req.is_live
+            || db
+                .get_imported_wallpaper(&req.wallpaper_id)?
+                .is_some_and(|r| r.kind == "live");
         let mut status = self.apply(app, db, cfg, req)?;
-        if !is_live { return Ok(status); }
+        if !is_live {
+            return Ok(status);
+        }
         let targets = {
             let guard = self.inner.lock().expect("engine mutex poisoned");
-            guard.detected.iter().filter(|m| requested_monitor.as_ref().is_none_or(|target| target == &m.id)).map(|m| m.id.clone()).collect::<Vec<_>>()
+            guard
+                .detected
+                .iter()
+                .filter(|m| {
+                    requested_monitor
+                        .as_ref()
+                        .is_none_or(|target| target == &m.id)
+                })
+                .map(|m| m.id.clone())
+                .collect::<Vec<_>>()
         };
         let started = std::time::Instant::now();
         loop {
             let reports = {
                 let guard = self.inner.lock().expect("engine mutex poisoned");
-                targets.iter().map(|id| guard.host_diagnostics.get(id).cloned()).collect::<Vec<_>>()
+                targets
+                    .iter()
+                    .map(|id| guard.host_diagnostics.get(id).cloned())
+                    .collect::<Vec<_>>()
             };
             if let Some(err) = reports.iter().flatten().find_map(|d| d.last_error.clone()) {
                 return Err(crate::error::VistaraError::Platform(err));
             }
-            if !targets.is_empty() && reports.iter().all(|item| item.as_ref().is_some_and(|d| d.wallpaper_id == wallpaper_id && d.attached && d.last_error.is_none())) {
+            if !targets.is_empty()
+                && reports.iter().all(|item| {
+                    item.as_ref().is_some_and(|d| {
+                        d.wallpaper_id == wallpaper_id && d.attached && d.last_error.is_none()
+                    })
+                })
+            {
                 let first = reports.iter().flatten().next().expect("nonempty reports");
                 status.applied_width = Some(first.actual_width);
                 status.applied_height = Some(first.actual_height);
@@ -490,21 +551,47 @@ impl WallpaperEngine {
                 return Ok(status);
             }
             if started.elapsed() >= std::time::Duration::from_millis(4000) {
-                return Err(crate::error::VistaraError::Platform("Timed out waiting for live host apply verification".into()));
+                return Err(crate::error::VistaraError::Platform(
+                    "Timed out waiting for live host apply verification".into(),
+                ));
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     }
 
-    pub fn remove_wallpaper(&self, app: &AppHandle, db: &Database, monitor_id: Option<&str>) -> VistaraResult<EngineStatus> {
-        let targets = {
+    pub fn remove_wallpaper(
+        &self,
+        app: &AppHandle,
+        db: &Database,
+        monitor_id: Option<&str>,
+    ) -> VistaraResult<EngineStatus> {
+        let (targets, had_static_wallpaper) = {
             let guard = self.inner.lock().expect("engine mutex poisoned");
-            guard.detected.iter().filter(|m| monitor_id.is_none_or(|target| m.id == target)).map(|m| m.id.clone()).collect::<Vec<_>>()
+            let targets = guard
+                .detected
+                .iter()
+                .filter(|m| monitor_id.is_none_or(|target| m.id == target))
+                .map(|m| m.id.clone())
+                .collect::<Vec<_>>();
+            let had_static = targets.iter().any(|id| {
+                guard
+                    .configs
+                    .get(id)
+                    .and_then(|config| config.active_wallpaper_id.as_ref())
+                    .is_some()
+                    && !guard.attached_hwnds.contains_key(id)
+                    && !guard.live_payloads.contains_key(id)
+            });
+            (targets, had_static)
         };
         for id in targets {
             self.teardown_live_host(app, &id);
             let mut guard = self.inner.lock().expect("engine mutex poisoned");
             clear_monitor_wallpaper(db, &mut guard, &id)?;
+        }
+        if had_static_wallpaper {
+            let previous = db.get_previous_windows_wallpaper().ok().flatten();
+            platform::restore_default_static_wallpaper(previous.as_deref())?;
         }
         let guard = self.inner.lock().expect("engine mutex poisoned");
         Ok(guard.status())
@@ -619,6 +706,11 @@ impl WallpaperEngine {
             }
 
             if !req.is_live {
+                if let Some(previous_path) = platform::get_current_static_wallpaper_path() {
+                    if !previous_path.ends_with("active-static-wallpaper.png") {
+                        db.save_previous_windows_wallpaper_if_unset(&previous_path)?;
+                    }
+                }
                 // Detach any active live host windows on target monitors and apply native static wallpaper
                 for m in &targets {
                     self.teardown_live_host(app, &m.id);
@@ -1234,14 +1326,28 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let engine = WallpaperEngine::new(&db);
         let report = LiveHostDiagnostics {
-            monitor_id: "monitor-a".into(), wallpaper_id: "wallpaper-a".into(), apply_status: "failed".into(),
-            hwnd: None, attached: false, requested_width: 2560, requested_height: 1600,
-            actual_width: 0, actual_height: 0, requested_fps: 30, actual_fps: 0.0,
-            renderer: "video".into(), video_state: "error".into(), last_error: Some("decode failed".into()), updated_at: 1,
+            monitor_id: "monitor-a".into(),
+            wallpaper_id: "wallpaper-a".into(),
+            apply_status: "failed".into(),
+            hwnd: None,
+            attached: false,
+            requested_width: 2560,
+            requested_height: 1600,
+            actual_width: 0,
+            actual_height: 0,
+            requested_fps: 30,
+            actual_fps: 0.0,
+            renderer: "video".into(),
+            video_state: "error".into(),
+            last_error: Some("decode failed".into()),
+            updated_at: 1,
         };
         engine.record_host_diagnostics(report);
         let inner = engine.inner.lock().unwrap();
-        assert_eq!(inner.host_diagnostics["monitor-a"].wallpaper_id, "wallpaper-a");
+        assert_eq!(
+            inner.host_diagnostics["monitor-a"].wallpaper_id,
+            "wallpaper-a"
+        );
         assert_eq!(inner.last_lifecycle_error.as_deref(), Some("decode failed"));
     }
 
@@ -1251,14 +1357,19 @@ mod tests {
         let engine = WallpaperEngine::new(&db);
         let mut guard = engine.inner.lock().unwrap();
         let ids = guard.configs.keys().cloned().collect::<Vec<_>>();
-        if ids.len() < 2 { return; }
+        if ids.len() < 2 {
+            return;
+        }
         let first = ids[0].clone();
         let second = ids[1].clone();
         guard.configs.get_mut(&first).unwrap().active_wallpaper_id = Some("wallpaper-a".into());
         guard.configs.get_mut(&second).unwrap().active_wallpaper_id = Some("wallpaper-b".into());
         clear_monitor_wallpaper(&db, &mut guard, &first).unwrap();
         assert_eq!(guard.configs[&first].active_wallpaper_id, None);
-        assert_eq!(guard.configs[&second].active_wallpaper_id.as_deref(), Some("wallpaper-b"));
+        assert_eq!(
+            guard.configs[&second].active_wallpaper_id.as_deref(),
+            Some("wallpaper-b")
+        );
         assert!(db.list_imported_wallpapers().unwrap().is_empty());
     }
 

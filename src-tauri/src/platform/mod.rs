@@ -238,6 +238,29 @@ pub fn apply_static_wallpaper(
     }
 }
 
+pub fn get_current_static_wallpaper_path() -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows::get_current_static_wallpaper_path()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+pub fn restore_default_static_wallpaper(previous_path: Option<&str>) -> VistaraResult<()> {
+    #[cfg(windows)]
+    {
+        windows::restore_default_static_wallpaper(previous_path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = previous_path;
+        Ok(())
+    }
+}
+
 pub fn apply_static_wallpaper_for_monitor(
     source_path: &Path,
     cache_dir: &Path,

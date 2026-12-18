@@ -351,6 +351,26 @@ impl Database {
         Ok(())
     }
 
+    pub fn get_previous_windows_wallpaper(&self) -> VistaraResult<Option<String>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'previous_windows_wallpaper'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn save_previous_windows_wallpaper_if_unset(&self, path: &str) -> VistaraResult<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES ('previous_windows_wallpaper', ?1, ?2)",
+            params![path, Self::now_ts()],
+        )?;
+        Ok(())
+    }
+
     // ---------- Favorites ----------
     pub fn list_favorites(&self) -> VistaraResult<Vec<String>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
@@ -784,6 +804,20 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previous_windows_wallpaper_is_persisted_once() {
+        let db = Database::open_in_memory().unwrap();
+        assert_eq!(db.get_previous_windows_wallpaper().unwrap(), None);
+        db.save_previous_windows_wallpaper_if_unset("C:/wallpapers/original.jpg")
+            .unwrap();
+        db.save_previous_windows_wallpaper_if_unset("C:/wallpapers/later.jpg")
+            .unwrap();
+        assert_eq!(
+            db.get_previous_windows_wallpaper().unwrap().as_deref(),
+            Some("C:/wallpapers/original.jpg")
+        );
+    }
 
     #[test]
     fn db_migrations_favorites_and_playlists_work() {

@@ -208,20 +208,7 @@ export default function WallpaperMedia({
       loading={mode === 'card' ? 'lazy' : undefined}
       onError={() => setLoadFailed(true)}
       style={{ filter, ...style }}
-      className={cn(
-        'size-full',
-        fitClass,
-        mode === 'card' &&
-          wallpaper.kind === 'live' &&
-          hovered &&
-          !globalPlaybackPaused &&
-          'live-ambient-motion',
-        mode === 'detail' &&
-          wallpaper.kind === 'live' &&
-          !globalPlaybackPaused &&
-          'live-ambient-motion',
-        className
-      )}
+      className={cn('size-full', fitClass, className)}
     />
   )
 }

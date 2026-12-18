@@ -23,9 +23,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SendMessageTimeoutW, SetParent, SetWindowLongW, SetWindowPos, ShowWindow,
     SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE, HWND_BOTTOM, HWND_TOP, MONITORINFOF_PRIMARY,
     SMTO_NORMAL, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS,
-    WS_DLGFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
+    SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    WS_THICKFRAME, WS_VISIBLE,
 };
 
 pub fn enable_per_monitor_dpi_awareness() {
@@ -284,6 +285,56 @@ pub fn apply_static_wallpaper(
     if ok == 0 {
         return Err(VistaraError::Platform(
             "SystemParametersInfoW(SPI_SETDESKWALLPAPER) failed".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn get_current_static_wallpaper_path() -> Option<String> {
+    let mut buffer = vec![0u16; 32768];
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETDESKWALLPAPER,
+            buffer.len() as u32,
+            buffer.as_mut_ptr() as *mut _,
+            0,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let end = buffer
+        .iter()
+        .position(|value| *value == 0)
+        .unwrap_or(buffer.len());
+    if end == 0 {
+        None
+    } else {
+        Some(String::from_utf16_lossy(&buffer[..end]))
+    }
+}
+
+pub fn restore_default_static_wallpaper(previous_path: Option<&str>) -> VistaraResult<()> {
+    let fallback = std::env::var_os("SystemRoot")
+        .map(|root| Path::new(&root).join("Web\\Wallpaper\\Windows\\img0.jpg"));
+    let path = previous_path
+        .map(Path::new)
+        .filter(|path| path.is_file())
+        .or_else(|| fallback.as_deref().filter(|path| path.is_file()));
+    let wide = path
+        .map(|path| to_wide(&path.to_string_lossy()))
+        .unwrap_or_else(|| to_wide(""));
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_SETDESKWALLPAPER,
+            0,
+            wide.as_ptr() as *mut _,
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        )
+    };
+    if ok == 0 {
+        return Err(VistaraError::Platform(
+            "SystemParametersInfoW(SPI_SETDESKWALLPAPER) failed while restoring wallpaper".into(),
         ));
     }
     Ok(())
