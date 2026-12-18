@@ -13,11 +13,11 @@
   </p>
 
   <p>
+    <a href="https://github.com/MIANHANZALA/Vistara/releases/tag/v1.0.0"><strong>Download v1.0.0</strong></a> •
+    <a href="docs/ANNOUNCEMENT_V1.0.0.md">Release Announcement</a> •
+    <a href="docs/V1.1_PLAN.md">v1.1.0 Plan</a> •
     <a href="#features">Features</a> •
-    <a href="#quality-modes">Quality Modes</a> •
     <a href="#installation">Installation</a> •
-    <a href="#building-from-source">Build from Source</a> •
-    <a href="#known-limitations">Known Limitations</a> •
     <a href="LICENSE">MIT License</a>
   </p>
 </div>
@@ -99,6 +99,8 @@ npm run tauri build  # Builds vistara.exe, NSIS setup, and WiX MSI
 ## Documentation
 
 - [Installation & Troubleshooting](docs/INSTALLATION.md)
+- [v1.0.0 Release Announcement](docs/ANNOUNCEMENT_V1.0.0.md)
+- [v1.1.0 Technical Plan](docs/V1.1_PLAN.md)
 - [Architecture Overview](docs/ARCHITECTURE.md)
 - [Catalog Providers](docs/CATALOG_PROVIDERS.md)
 - [Plugin SDK Guide](docs/PLUGINS.md)
