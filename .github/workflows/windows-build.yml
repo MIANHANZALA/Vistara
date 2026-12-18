@@ -24,6 +24,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
+          targets: x86_64-pc-windows-msvc
           components: clippy
 
       - name: Rust cache
@@ -56,10 +57,11 @@ jobs:
           Copy-Item src-tauri/target/release/vistara.exe release-artifacts/
           Copy-Item src-tauri/target/release/bundle/nsis/*.exe release-artifacts/
           Copy-Item src-tauri/target/release/bundle/msi/*.msi release-artifacts/
-          Get-ChildItem release-artifacts -File | Sort-Object Name | ForEach-Object {
+          $lines = Get-ChildItem release-artifacts -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object Name | ForEach-Object {
             $h = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLower()
             "$h  $($_.Name)"
-          } | Set-Content -Path release-artifacts/SHA256SUMS.txt -Encoding ASCII
+          }
+          $lines | Set-Content -Path release-artifacts/SHA256SUMS.txt -Encoding ASCII
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
