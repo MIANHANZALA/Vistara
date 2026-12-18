@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 64" fill="none">
+  <defs>
+    <linearGradient id="vf-dark-bg" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E232E" />
+      <stop offset="100%" stop-color="#11141B" />
+    </linearGradient>
+  </defs>
+  <rect x="4" y="6" width="52" height="52" rx="14" fill="url(#vf-dark-bg)" stroke="#E8EBF0" stroke-opacity="0.16" />
+  <rect x="13" y="16" width="34" height="32" rx="8" stroke="#E8EBF0" stroke-opacity="0.22" stroke-width="1.8" />
+  <path d="M20.5 25L30 40.5L39.5 25" stroke="#F4F6FA" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M26 25L30 31.5L34 25" stroke="#9BA4B5" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+  <text
+    x="72"
+    y="40"
+    fill="#E8EBF0"
+    font-family="'Bricolage Grotesque', 'Geist', system-ui, sans-serif"
+    font-size="28"
+    font-weight="700"
+    letter-spacing="-0.03em"
+  >Vistara</text>
+</svg>

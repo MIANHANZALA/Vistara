@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Vistara Live Host</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #0b0e14;
+        font-family: 'Geist', system-ui, -apple-system, sans-serif;
+        user-select: none;
+      }
+      #stage {
+        position: fixed;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        transition: opacity 450ms cubic-bezier(0.16, 1, 0.3, 1), filter 180ms ease;
+      }
+      #gl-canvas,
+      #fx-canvas,
+      #video-layer,
+      #plugin-frame {
+        position: fixed;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        border: 0;
+        display: none;
+      }
+      #video-layer {
+        object-fit: cover;
+      }
+      #overlay-text {
+        position: fixed;
+        top: 44px;
+        right: 48px;
+        max-width: 42vw;
+        font-size: 28px;
+        font-weight: 700;
+        letter-spacing: -0.025em;
+        color: #f4f6fa;
+        text-shadow: 0 4px 24px rgba(0, 0, 0, 0.55);
+        pointer-events: none;
+        display: none;
+      }
+      #sysmon-hud {
+        position: fixed;
+        left: 36px;
+        bottom: 48px;
+        display: none;
+        min-width: 280px;
+        padding: 18px 20px;
+        border-radius: 18px;
+        border: 1px solid rgba(225, 232, 245, 0.16);
+        background: rgba(15, 18, 26, 0.68);
+        backdrop-filter: blur(18px);
+        color: #e8ebf0;
+        box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
+      }
+      .hud-kicker {
+        font-size: 11px;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: #8f96a4;
+      }
+      .hud-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        margin-top: 9px;
+        font-family: ui-monospace, monospace;
+        font-size: 12.5px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="stage">
+      <canvas id="gl-canvas"></canvas>
+      <canvas id="fx-canvas"></canvas>
+      <video id="video-layer" loop playsinline></video>
+      <iframe
+        id="plugin-frame"
+        sandbox="allow-scripts"
+        referrerpolicy="no-referrer"
+        title="Sandboxed Vistara Plugin"
+      ></iframe>
+    </div>
+    <div id="overlay-text"></div>
+    <div id="sysmon-hud">
+      <div class="hud-kicker">Vistara System Telemetry</div>
+      <div class="hud-row"><span>CPU Load</span><strong id="hud-cpu">0%</strong></div>
+      <div class="hud-row"><span>Memory</span><strong id="hud-ram">0 / 0 MB</strong></div>
+      <div class="hud-row"><span>Network</span><strong id="hud-net">0 / 0 KB/s</strong></div>
+    </div>
+    <script type="module" src="/src/live/main.ts"></script>
+  </body>
+</html>

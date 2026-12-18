@@ -1,0 +1,805 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+use sysinfo::{Networks, System};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+
+use crate::config::{AppConfig, CustomQualitySpec, QualityTier};
+use crate::db::{Database, MonitorConfigRecord, WallpaperCustomization};
+use crate::error::VistaraResult;
+use crate::platform::{self, DetectedMonitor, FitMode};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorView {
+    pub id: String,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+    pub is_primary: bool,
+    pub aspect_ratio: String,
+    pub recommended_quality: QualityTier,
+    pub active_wallpaper_id: Option<String>,
+    pub active_quality: QualityTier,
+    pub custom_spec: Option<CustomQualitySpec>,
+    pub fit_mode: FitMode,
+    pub paused: bool,
+    pub fps_override: Option<u32>,
+    pub volume: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyWallpaperRequest {
+    pub wallpaper_id: String,
+    pub monitor_id: Option<String>,
+    pub quality: QualityTier,
+    pub custom_spec: Option<CustomQualitySpec>,
+    pub fit_mode: FitMode,
+    pub is_live: bool,
+    pub live_renderer: Option<String>,
+    pub shader_preset: Option<String>,
+    pub file_path: Option<String>,
+    pub image_url: Option<String>,
+    pub volume: Option<f32>,
+    pub muted: Option<bool>,
+    pub speed: Option<f32>,
+    pub mouse_interactive: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineStatus {
+    pub backend: String,
+    pub ready: bool,
+    pub playback_paused: bool,
+    pub pause_reason: Option<String>,
+    pub active_monitors: usize,
+    pub live_hosts: usize,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemMetrics {
+    pub cpu_usage_pct: f32,
+    pub memory_used_mb: u64,
+    pub memory_total_mb: u64,
+    pub fullscreen_detected: bool,
+    pub battery_saver_detected: bool,
+    pub net_rx_kbps: f32,
+    pub net_tx_kbps: f32,
+    pub gpu_adapter: String,
+    pub on_battery: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveHostPayload {
+    pub monitor_id: String,
+    pub wallpaper_id: String,
+    pub renderer: String,
+    pub preset: String,
+    pub media_url: Option<String>,
+    pub paused: bool,
+    pub fps: u32,
+    pub render_scale: f32,
+    pub volume: f32,
+    pub muted: bool,
+    pub speed: f32,
+    pub mouse_interactive: bool,
+    pub cpu_usage_pct: f32,
+    pub memory_used_mb: u64,
+    pub memory_total_mb: u64,
+    pub blur_px: f32,
+    pub brightness: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+    pub hue_deg: i32,
+    pub parallax_strength: f32,
+    pub particle_count: u32,
+    pub overlay_text: String,
+    pub overlay_opacity: f32,
+    pub transition: String,
+    pub transition_ms: u32,
+    pub net_rx_kbps: f32,
+    pub net_tx_kbps: f32,
+}
+
+pub struct EngineInner {
+    pub detected: Vec<DetectedMonitor>,
+    pub configs: HashMap<String, MonitorConfigRecord>,
+    pub live_payloads: HashMap<String, LiveHostPayload>,
+    pub attached_hwnds: HashMap<String, isize>,
+    pub workerw_hwnd: Option<isize>,
+    pub manual_paused: bool,
+    pub auto_pause_reason: Option<String>,
+    pub sys: System,
+    pub networks: Networks,
+    pub network_baseline: (u64, u64, std::time::Instant),
+}
+
+impl EngineInner {
+    pub fn new(db: &Database) -> Self {
+        let detected = platform::detect_monitors();
+        let saved = db.list_monitor_configs().unwrap_or_default();
+        let mut configs = HashMap::new();
+
+        for m in &detected {
+            if let Some(existing) = saved.iter().find(|s| s.monitor_id == m.id) {
+                configs.insert(m.id.clone(), existing.clone());
+            } else {
+                let rec = MonitorConfigRecord {
+                    monitor_id: m.id.clone(),
+                    active_wallpaper_id: Some(if m.is_primary {
+                        "obsidian-ridges".to_string()
+                    } else {
+                        "nordic-fjord-mist".to_string()
+                    }),
+                    active_quality: m.recommended_quality,
+                    custom_spec: None,
+                    fit_mode: FitMode::Fill.as_str().to_string(),
+                    paused: false,
+                    fps_override: None,
+                    volume: 0.0,
+                };
+                let _ = db.save_monitor_config(&rec);
+                configs.insert(m.id.clone(), rec);
+            }
+        }
+
+        let mut sys = System::new_all();
+        sys.refresh_cpu_all();
+        sys.refresh_memory();
+        let networks = Networks::new_with_refreshed_list();
+
+        Self {
+            detected,
+            configs,
+            live_payloads: HashMap::new(),
+            attached_hwnds: HashMap::new(),
+            workerw_hwnd: platform::get_current_workerw(),
+            manual_paused: false,
+            auto_pause_reason: None,
+            sys,
+            networks,
+            network_baseline: (0, 0, std::time::Instant::now()),
+        }
+    }
+
+    pub fn refresh_monitors(&mut self, db: &Database) -> Vec<MonitorView> {
+        let fresh = platform::detect_monitors();
+        self.detected = fresh;
+        for m in &self.detected {
+            if !self.configs.contains_key(&m.id) {
+                let rec = MonitorConfigRecord {
+                    monitor_id: m.id.clone(),
+                    active_wallpaper_id: Some("obsidian-ridges".to_string()),
+                    active_quality: m.recommended_quality,
+                    custom_spec: None,
+                    fit_mode: FitMode::Fill.as_str().to_string(),
+                    paused: false,
+                    fps_override: None,
+                    volume: 0.0,
+                };
+                let _ = db.save_monitor_config(&rec);
+                self.configs.insert(m.id.clone(), rec);
+            }
+        }
+        self.monitor_views()
+    }
+
+    pub fn monitor_views(&self) -> Vec<MonitorView> {
+        self.detected
+            .iter()
+            .map(|m| {
+                let cfg = self.configs.get(&m.id);
+                MonitorView {
+                    id: m.id.clone(),
+                    name: m.name.clone(),
+                    x: m.x,
+                    y: m.y,
+                    width: m.width,
+                    height: m.height,
+                    refresh_hz: m.refresh_hz,
+                    is_primary: m.is_primary,
+                    aspect_ratio: m.aspect_ratio.clone(),
+                    recommended_quality: m.recommended_quality,
+                    active_wallpaper_id: cfg.and_then(|c| c.active_wallpaper_id.clone()),
+                    active_quality: cfg
+                        .map(|c| c.active_quality)
+                        .unwrap_or(m.recommended_quality),
+                    custom_spec: cfg.and_then(|c| c.custom_spec.clone()),
+                    fit_mode: cfg
+                        .map(|c| FitMode::parse(&c.fit_mode))
+                        .unwrap_or(FitMode::Fill),
+                    paused: cfg.map(|c| c.paused).unwrap_or(false),
+                    fps_override: cfg.and_then(|c| c.fps_override),
+                    volume: cfg.map(|c| c.volume).unwrap_or(0.0),
+                }
+            })
+            .collect()
+    }
+
+    pub fn status(&self) -> EngineStatus {
+        let paused = self.manual_paused || self.auto_pause_reason.is_some();
+        let reason = if self.manual_paused {
+            Some("Paused by user".to_string())
+        } else {
+            self.auto_pause_reason.clone()
+        };
+        EngineStatus {
+            backend: if cfg!(windows) {
+                "win32-workerw-hybrid".to_string()
+            } else {
+                "cross-platform".to_string()
+            },
+            ready: true,
+            playback_paused: paused,
+            pause_reason: reason,
+            active_monitors: self.detected.len(),
+            live_hosts: self.attached_hwnds.len(),
+            note: "Native Windows SPI_SETDESKWALLPAPER + WorkerW live host active.".to_string(),
+        }
+    }
+
+    pub fn sample_metrics(&mut self) -> SystemMetrics {
+        self.sys.refresh_cpu_all();
+        self.sys.refresh_memory();
+        self.networks.refresh(true);
+        let rx: u64 = self.networks.values().map(|n| n.total_received()).sum();
+        let tx: u64 = self.networks.values().map(|n| n.total_transmitted()).sum();
+        let elapsed = self.network_baseline.2.elapsed().as_secs_f32().max(0.001);
+        let rx_kbps = rx.saturating_sub(self.network_baseline.0) as f32 / 1024.0 / elapsed;
+        let tx_kbps = tx.saturating_sub(self.network_baseline.1) as f32 / 1024.0 / elapsed;
+        self.network_baseline = (rx, tx, std::time::Instant::now());
+        let cpu = self.sys.global_cpu_usage();
+        let used_mb = self.sys.used_memory() / (1024 * 1024);
+        let total_mb = self.sys.total_memory() / (1024 * 1024);
+        SystemMetrics {
+            cpu_usage_pct: (cpu * 10.0).round() / 10.0,
+            memory_used_mb: used_mb,
+            memory_total_mb: total_mb,
+            fullscreen_detected: platform::is_fullscreen_or_game_active(),
+            battery_saver_detected: platform::is_battery_saver_active(),
+            net_rx_kbps: rx_kbps,
+            net_tx_kbps: tx_kbps,
+            gpu_adapter: platform::detect_gpu_adapter_name(),
+            on_battery: platform::is_on_battery(),
+        }
+    }
+}
+
+impl FitMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FitMode::Fill => "fill",
+            FitMode::Fit => "fit",
+            FitMode::Stretch => "stretch",
+            FitMode::Center => "center",
+            FitMode::Span => "span",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "fit" => FitMode::Fit,
+            "stretch" => FitMode::Stretch,
+            "center" => FitMode::Center,
+            "span" => FitMode::Span,
+            _ => FitMode::Fill,
+        }
+    }
+}
+
+pub struct WallpaperEngine {
+    pub inner: Mutex<EngineInner>,
+}
+
+fn effective_pause(
+    manual_paused: bool,
+    auto_pause_reason: Option<&str>,
+    monitor_paused: bool,
+) -> bool {
+    manual_paused || auto_pause_reason.is_some() || monitor_paused
+}
+
+impl WallpaperEngine {
+    pub fn new(db: &Database) -> Self {
+        Self {
+            inner: Mutex::new(EngineInner::new(db)),
+        }
+    }
+
+    pub fn apply(
+        &self,
+        app: &AppHandle,
+        db: &Database,
+        cfg: &AppConfig,
+        req: ApplyWallpaperRequest,
+    ) -> VistaraResult<EngineStatus> {
+        let targets: Vec<DetectedMonitor> = {
+            let guard = self.inner.lock().expect("engine mutex poisoned");
+            guard
+                .detected
+                .iter()
+                .filter(|m| match &req.monitor_id {
+                    Some(target) => &m.id == target,
+                    None => true,
+                })
+                .cloned()
+                .collect()
+        };
+
+        if !req.is_live {
+            // Detach any active live host windows on target monitors and apply native static wallpaper
+            for m in &targets {
+                self.teardown_live_host(app, &m.id);
+                if let Some(path_str) = &req.file_path {
+                    let p = Path::new(path_str);
+                    if p.exists() {
+                        platform::apply_static_wallpaper_for_monitor(
+                            p,
+                            Path::new(&cfg.cache_directory),
+                            req.fit_mode,
+                            Some((m.x, m.y, m.width, m.height)),
+                            Some((m.width, m.height)),
+                        )?;
+                    } else {
+                        return Err(crate::error::VistaraError::NotFound(path_str.clone()));
+                    }
+                } else {
+                    return Err(crate::error::VistaraError::NotFound(
+                        "Static wallpaper file path is missing".into(),
+                    ));
+                }
+            }
+        } else {
+            // Spawn/update WorkerW-hosted live wallpaper window for each target monitor
+            let renderer = req.live_renderer.clone().unwrap_or_else(|| "shader".into());
+            let preset = req
+                .shader_preset
+                .clone()
+                .unwrap_or_else(|| "obsidian-aurora".into());
+            let fps = req
+                .custom_spec
+                .as_ref()
+                .map(|s| s.fps)
+                .unwrap_or(cfg.fps_cap)
+                .min(
+                    cfg.effective_config(platform::detect_gpu_adapter_name(), false)
+                        .effective_fps,
+                );
+            let effective = cfg.effective_config(platform::detect_gpu_adapter_name(), false);
+
+            for m in &targets {
+                let payload = LiveHostPayload {
+                    monitor_id: m.id.clone(),
+                    wallpaper_id: req.wallpaper_id.clone(),
+                    renderer: renderer.clone(),
+                    preset: preset.clone(),
+                    media_url: req.file_path.clone().or_else(|| req.image_url.clone()),
+                    paused: {
+                        let g = self.inner.lock().expect("engine mutex poisoned");
+                        effective_pause(
+                            g.manual_paused,
+                            g.auto_pause_reason.as_deref(),
+                            g.configs.get(&m.id).map(|c| c.paused).unwrap_or(false),
+                        )
+                    },
+                    fps,
+                    render_scale: effective.render_scale,
+                    volume: req.volume.unwrap_or(cfg.volume),
+                    muted: req.muted.unwrap_or(cfg.muted),
+                    speed: req.speed.unwrap_or(1.0),
+                    mouse_interactive: req.mouse_interactive.unwrap_or(true),
+                    cpu_usage_pct: 0.0,
+                    memory_used_mb: 0,
+                    memory_total_mb: 0,
+                    blur_px: 0.0,
+                    brightness: 1.0,
+                    contrast: 1.0,
+                    saturation: 1.0,
+                    hue_deg: 0,
+                    parallax_strength: 0.0,
+                    particle_count: 0,
+                    overlay_text: String::new(),
+                    overlay_opacity: 0.0,
+                    transition: cfg.transition_type.clone(),
+                    transition_ms: cfg.transition_duration_ms,
+                    net_rx_kbps: 0.0,
+                    net_tx_kbps: 0.0,
+                };
+                self.ensure_live_host(app, m, payload)?;
+                if let Some(custom) = db.get_wallpaper_customization(&req.wallpaper_id)? {
+                    self.apply_customization_live(app, &req.wallpaper_id, &custom);
+                }
+            }
+        }
+
+        if req.is_live {
+            self.apply_settings_live(app, cfg);
+        }
+
+        let mut guard = self.inner.lock().expect("engine mutex poisoned");
+        for m in &targets {
+            let monitor_paused = guard.configs.get(&m.id).map(|c| c.paused).unwrap_or(false);
+            let rec = MonitorConfigRecord {
+                monitor_id: m.id.clone(),
+                active_wallpaper_id: Some(req.wallpaper_id.clone()),
+                active_quality: req.quality,
+                custom_spec: req.custom_spec.clone(),
+                fit_mode: req.fit_mode.as_str().to_string(),
+                paused: monitor_paused,
+                fps_override: req.custom_spec.as_ref().map(|s| s.fps),
+                volume: req.volume.unwrap_or(cfg.volume),
+            };
+            let _ = db.save_monitor_config(&rec);
+            guard.configs.insert(m.id.clone(), rec);
+        }
+        let _ = db.record_recent(&req.wallpaper_id);
+
+        Ok(guard.status())
+    }
+
+    fn ensure_live_host(
+        &self,
+        app: &AppHandle,
+        monitor: &DetectedMonitor,
+        payload: LiveHostPayload,
+    ) -> VistaraResult<()> {
+        let label = format!("vistara-live-{}", monitor.id);
+
+        if let Some(win) = app.get_webview_window(&label) {
+            let _ = win.emit("live://update", &payload);
+            let mut guard = self.inner.lock().expect("engine mutex poisoned");
+            guard.live_payloads.insert(monitor.id.clone(), payload);
+            return Ok(());
+        }
+
+        let builder = WebviewWindowBuilder::new(
+            app,
+            &label,
+            WebviewUrl::App(format!("live-host.html?monitor={}", monitor.id).into()),
+        )
+        .title(format!("Vistara Live ({})", monitor.id))
+        .decorations(false)
+        .resizable(false)
+        .skip_taskbar(true)
+        .focused(false)
+        .visible(false)
+        .inner_size(monitor.width as f64, monitor.height as f64)
+        .position(monitor.x as f64, monitor.y as f64);
+
+        let win = builder
+            .build()
+            .map_err(|e| crate::error::VistaraError::Platform(e.to_string()))?;
+
+        {
+            let mut guard = self.inner.lock().expect("engine mutex poisoned");
+            guard
+                .live_payloads
+                .insert(monitor.id.clone(), payload.clone());
+        }
+        #[cfg(windows)]
+        {
+            let hwnd = win
+                .hwnd()
+                .map_err(|e| crate::error::VistaraError::Platform(e.to_string()))?;
+            let raw = hwnd.0 as isize;
+            platform::attach_live_hwnd(raw, monitor.x, monitor.y, monitor.width, monitor.height)?;
+            let mut guard = self.inner.lock().expect("engine mutex poisoned");
+            guard.attached_hwnds.insert(monitor.id.clone(), raw);
+        }
+
+        let _ = win.emit("live://update", &payload);
+        win.show()
+            .map_err(|e| crate::error::VistaraError::Platform(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn get_live_host_payload(&self, monitor_id: &str) -> Option<LiveHostPayload> {
+        self.inner
+            .lock()
+            .ok()?
+            .live_payloads
+            .get(monitor_id)
+            .cloned()
+    }
+
+    pub fn apply_settings_live(&self, app: &AppHandle, cfg: &AppConfig) {
+        let effective = cfg.effective_config(platform::detect_gpu_adapter_name(), false);
+        let payloads = {
+            let mut guard = self.inner.lock().expect("engine mutex poisoned");
+            let requested_fps = guard
+                .configs
+                .iter()
+                .map(|(id, monitor)| (id.clone(), monitor.fps_override.unwrap_or(cfg.fps_cap)))
+                .collect::<HashMap<_, _>>();
+            guard
+                .live_payloads
+                .iter_mut()
+                .map(|(id, p)| {
+                    p.fps = requested_fps
+                        .get(id)
+                        .copied()
+                        .unwrap_or(cfg.fps_cap)
+                        .min(effective.effective_fps);
+                    p.render_scale = effective.render_scale;
+                    p.particle_count = p.particle_count.min(effective.max_particles);
+                    if !effective.blur_allowed {
+                        p.blur_px = 0.0;
+                    }
+                    (id.clone(), p.clone())
+                })
+                .collect::<Vec<_>>()
+        };
+        for (id, payload) in payloads {
+            if let Some(win) = app.get_webview_window(&format!("vistara-live-{id}")) {
+                let _ = win.emit("live://update", &payload);
+            }
+        }
+    }
+
+    pub fn teardown_live_host(&self, app: &AppHandle, monitor_id: &str) {
+        let label = format!("vistara-live-{monitor_id}");
+        let hwnd_opt = {
+            let mut guard = self.inner.lock().expect("engine mutex poisoned");
+            guard.live_payloads.remove(monitor_id);
+            guard.attached_hwnds.remove(monitor_id)
+        };
+        if let Some(hwnd) = hwnd_opt {
+            platform::detach_live_hwnd(hwnd);
+        }
+        if let Some(win) = app.get_webview_window(&label) {
+            let _ = win.close();
+        }
+    }
+
+    pub fn teardown_all_live_hosts(&self, app: &AppHandle) {
+        let ids: Vec<String> = {
+            let guard = self.inner.lock().expect("engine mutex poisoned");
+            guard.attached_hwnds.keys().cloned().collect()
+        };
+        for id in ids {
+            self.teardown_live_host(app, &id);
+        }
+    }
+
+    pub fn apply_customization_live(
+        &self,
+        app: &AppHandle,
+        wallpaper_id: &str,
+        custom: &WallpaperCustomization,
+    ) {
+        let value =
+            serde_json::from_str::<serde_json::Value>(&custom.preset_json).unwrap_or_default();
+        let payloads = {
+            let mut g = self.inner.lock().expect("engine mutex poisoned");
+            let ids: Vec<_> = g
+                .live_payloads
+                .iter()
+                .filter(|(_, p)| p.wallpaper_id == wallpaper_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| {
+                    let p = g.live_payloads.get_mut(&id)?;
+                    macro_rules! set {
+                        ($field:ident,$key:literal,$ty:ty) => {
+                            if let Some(v) = value
+                                .get($key)
+                                .and_then(|x| serde_json::from_value::<$ty>(x.clone()).ok())
+                            {
+                                p.$field = v;
+                            }
+                        };
+                    }
+                    set!(blur_px, "blurPx", f32);
+                    set!(brightness, "brightness", f32);
+                    set!(contrast, "contrast", f32);
+                    set!(saturation, "saturation", f32);
+                    set!(hue_deg, "hueDeg", i32);
+                    set!(parallax_strength, "parallaxStrength", f32);
+                    set!(particle_count, "particleCount", u32);
+                    set!(overlay_text, "overlayText", String);
+                    set!(overlay_opacity, "overlayOpacity", f32);
+                    set!(transition, "transition", String);
+                    set!(transition_ms, "transitionMs", u32);
+                    Some((id, p.clone()))
+                })
+                .collect::<Vec<_>>()
+        };
+        for (id, p) in payloads {
+            if let Some(w) = app.get_webview_window(&format!("vistara-live-{id}")) {
+                let _ = w.emit("live://update", p);
+            }
+        }
+    }
+
+    pub fn broadcast_pause(&self, app: &AppHandle, paused: bool) {
+        let payloads: Vec<(String, LiveHostPayload)> = {
+            let mut guard = self.inner.lock().expect("engine mutex poisoned");
+            let monitor_pauses: HashMap<String, bool> = guard
+                .configs
+                .iter()
+                .map(|(id, config)| (id.clone(), config.paused))
+                .collect();
+            guard
+                .live_payloads
+                .iter_mut()
+                .map(|(k, p)| {
+                    p.paused = paused || monitor_pauses.get(k).copied().unwrap_or(false);
+                    (k.clone(), p.clone())
+                })
+                .collect()
+        };
+
+        for (monitor_id, payload) in payloads {
+            let label = format!("vistara-live-{monitor_id}");
+            if let Some(win) = app.get_webview_window(&label) {
+                let _ = win.emit("live://update", &payload);
+            }
+        }
+    }
+
+    pub fn sync_monitor_live_host(&self, app: &AppHandle, monitor_id: &str) {
+        let (payload, win) = {
+            let mut guard = self.inner.lock().expect("engine mutex poisoned");
+            let paused_global = effective_pause(
+                guard.manual_paused,
+                guard.auto_pause_reason.as_deref(),
+                false,
+            );
+            let cfg = guard.configs.get(monitor_id).cloned();
+            let Some(payload) = guard.live_payloads.get_mut(monitor_id) else {
+                return;
+            };
+            if let Some(cfg) = cfg {
+                payload.paused = paused_global || cfg.paused;
+                payload.volume = cfg.volume;
+                payload.fps = cfg.fps_override.unwrap_or(payload.fps);
+            }
+            (
+                payload.clone(),
+                app.get_webview_window(&format!("vistara-live-{monitor_id}")),
+            )
+        };
+        if let Some(win) = win {
+            let _ = win.emit("live://update", &payload);
+        }
+    }
+
+    pub fn reconcile_monitors_and_workerw(&self, app: &AppHandle, db: &Database) {
+        let fresh = platform::detect_monitors();
+        let workerw = platform::get_current_workerw();
+        let (stale, active, changed, restart) = {
+            let mut guard = self.inner.lock().expect("engine mutex poisoned");
+            let old = guard.detected.clone();
+            let changed = old.len() != fresh.len()
+                || old.iter().any(|m| {
+                    fresh
+                        .iter()
+                        .find(|n| n.id == m.id)
+                        .map(|n| (m.x, m.y, m.width, m.height) != (n.x, n.y, n.width, n.height))
+                        .unwrap_or(true)
+                });
+            let restart = workerw != guard.workerw_hwnd;
+            let fresh_ids: std::collections::HashSet<_> =
+                fresh.iter().map(|m| m.id.as_str()).collect();
+            let stale: Vec<_> = guard
+                .attached_hwnds
+                .keys()
+                .filter(|id| !fresh_ids.contains(id.as_str()))
+                .cloned()
+                .collect();
+            guard.detected = fresh.clone();
+            guard.workerw_hwnd = workerw;
+            for m in &fresh {
+                if !guard.configs.contains_key(&m.id) {
+                    let rec = MonitorConfigRecord {
+                        monitor_id: m.id.clone(),
+                        active_wallpaper_id: None,
+                        active_quality: m.recommended_quality,
+                        custom_spec: None,
+                        fit_mode: FitMode::Fill.as_str().into(),
+                        paused: false,
+                        fps_override: None,
+                        volume: 0.0,
+                    };
+                    let _ = db.save_monitor_config(&rec);
+                    guard.configs.insert(m.id.clone(), rec);
+                }
+            }
+            let active = fresh
+                .iter()
+                .filter_map(|m| {
+                    guard
+                        .live_payloads
+                        .get(&m.id)
+                        .cloned()
+                        .map(|p| (m.clone(), p))
+                })
+                .collect::<Vec<_>>();
+            (stale, active, changed, restart)
+        };
+        for id in stale {
+            self.teardown_live_host(app, &id);
+        }
+        if restart || changed {
+            for (monitor, payload) in active {
+                let label = format!("vistara-live-{}", monitor.id);
+                if restart {
+                    if let Some(win) = app.get_webview_window(&label) {
+                        if let Ok(hwnd) = win.hwnd() {
+                            let raw = hwnd.0 as isize;
+                            let _ = platform::attach_live_hwnd(
+                                raw,
+                                monitor.x,
+                                monitor.y,
+                                monitor.width,
+                                monitor.height,
+                            );
+                            self.inner
+                                .lock()
+                                .expect("engine mutex poisoned")
+                                .attached_hwnds
+                                .insert(monitor.id.clone(), raw);
+                        }
+                    }
+                } else if let Some(hwnd) = self
+                    .inner
+                    .lock()
+                    .expect("engine mutex poisoned")
+                    .attached_hwnds
+                    .get(&monitor.id)
+                    .copied()
+                {
+                    let _ = platform::reposition_live_hwnd(
+                        hwnd,
+                        monitor.x,
+                        monitor.y,
+                        monitor.width,
+                        monitor.height,
+                    );
+                }
+                if let Some(win) = app.get_webview_window(&label) {
+                    let _ = win.set_position(tauri::Position::Physical(
+                        tauri::PhysicalPosition::new(monitor.x, monitor.y),
+                    ));
+                    let _ = win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+                        monitor.width,
+                        monitor.height,
+                    )));
+                    let _ = win.emit("live://update", &payload);
+                }
+            }
+        }
+        if changed {
+            let _ = app.emit(
+                "monitors://changed",
+                self.inner
+                    .lock()
+                    .expect("engine mutex poisoned")
+                    .monitor_views(),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_pause;
+    #[test]
+    fn effective_pause_combines_all_sources() {
+        assert!(!effective_pause(false, None, false));
+        assert!(effective_pause(true, None, false));
+        assert!(effective_pause(false, Some("fullscreen"), false));
+        assert!(effective_pause(false, None, true));
+    }
+}

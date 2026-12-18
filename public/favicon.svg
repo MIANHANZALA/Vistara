@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="v-dark-bg" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E232E" />
+      <stop offset="100%" stop-color="#11141B" />
+    </linearGradient>
+    <linearGradient id="v-dark-rim" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22" />
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.14" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#v-dark-bg)" />
+  <rect x="2.5" y="2.5" width="59" height="59" rx="15.5" stroke="url(#v-dark-rim)" stroke-width="1" />
+  <rect x="13" y="15" width="38" height="34" rx="9" stroke="#E8EBF0" stroke-opacity="0.22" stroke-width="2" />
+  <path
+    d="M21 24.5L32 42.5L43 24.5"
+    stroke="#F4F6FA"
+    stroke-width="3.8"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M27.5 24.5L32 32L36.5 24.5"
+    stroke="#9BA4B5"
+    stroke-width="2.4"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+</svg>

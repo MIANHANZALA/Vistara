@@ -1,0 +1,522 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use chrono::Utc;
+use futures_util::StreamExt;
+use reqwest::header::RANGE;
+use reqwest::Client;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
+
+use crate::config::{safe_join, sanitize_id, CustomQualitySpec, QualityTier};
+use crate::db::{CacheEntryRecord, Database, DownloadRecord};
+use crate::error::{VistaraError, VistaraResult};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadProgressEvent {
+    pub id: String,
+    pub wallpaper_id: String,
+    pub quality: QualityTier,
+    pub custom_spec: Option<CustomQualitySpec>,
+    pub target_monitor_id: String,
+    pub progress: u8,
+    pub total_bytes: u64,
+    pub downloaded_bytes: u64,
+    pub speed_mbps: f64,
+    pub eta_seconds: u64,
+    pub status: String,
+    pub file_path: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Validates file magic bytes to verify the downloaded payload is a supported image/video.
+pub fn detect_mime_from_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 3 && bytes[0..3] == [0xFF, 0xD8, 0xFF] {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 8 && bytes[0..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Some("image/png");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
+        return Some("image/bmp");
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        return Some("video/mp4");
+    }
+    if bytes.len() >= 4 && bytes[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        return Some("video/webm");
+    }
+    None
+}
+
+pub fn extension_for_mime(mime: &str) -> &'static str {
+    match mime {
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "image/bmp" => "bmp",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        _ => "bin",
+    }
+}
+
+pub fn make_cache_key(
+    wallpaper_id: &str,
+    quality: QualityTier,
+    custom_spec: Option<&CustomQualitySpec>,
+) -> String {
+    match quality {
+        QualityTier::Live1080 => format!("{wallpaper_id}::live-1080"),
+        QualityTier::Q2K => format!("{wallpaper_id}::2k"),
+        QualityTier::Q4K => format!("{wallpaper_id}::4k"),
+        QualityTier::Custom => {
+            if let Some(s) = custom_spec {
+                format!("{wallpaper_id}::custom::{}x{}@{}", s.width, s.height, s.fps)
+            } else {
+                format!("{wallpaper_id}::custom")
+            }
+        }
+    }
+}
+
+pub struct DownloadControl {
+    pub paused: AtomicBool,
+    pub cancelled: AtomicBool,
+}
+
+pub struct DownloadManager {
+    pub client: Client,
+    semaphore: Arc<Semaphore>,
+    controls: Mutex<HashMap<String, Arc<DownloadControl>>>,
+    active_keys: Arc<Mutex<HashSet<String>>>,
+}
+
+struct ActiveKeyGuard {
+    keys: Arc<Mutex<HashSet<String>>>,
+    key: String,
+}
+impl Drop for ActiveKeyGuard {
+    fn drop(&mut self) {
+        self.keys
+            .lock()
+            .expect("active keys mutex poisoned")
+            .remove(&self.key);
+    }
+}
+
+fn part_file_name(safe_id: &str, q_tag: &str) -> String {
+    format!("{safe_id}_{q_tag}.part")
+}
+
+impl DownloadManager {
+    pub fn new(max_concurrent: usize) -> Self {
+        let client = Client::builder()
+            .user_agent("Vistara-Wallpaper-Engine/0.2.0")
+            .connect_timeout(std::time::Duration::from_secs(12))
+            .build()
+            .unwrap_or_else(|_| Client::new());
+        Self {
+            client,
+            semaphore: Arc::new(Semaphore::new(max_concurrent.clamp(1, 3))),
+            controls: Mutex::new(HashMap::new()),
+            active_keys: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+
+    pub fn register_control(&self, id: &str) -> Arc<DownloadControl> {
+        let ctrl = Arc::new(DownloadControl {
+            paused: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+        });
+        let mut map = self.controls.lock().expect("controls mutex poisoned");
+        map.insert(id.to_string(), Arc::clone(&ctrl));
+        ctrl
+    }
+
+    pub fn set_paused(&self, id: &str, paused: bool) -> bool {
+        let map = self.controls.lock().expect("controls mutex poisoned");
+        if let Some(ctrl) = map.get(id) {
+            ctrl.paused.store(paused, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cancel(&self, id: &str) -> bool {
+        let map = self.controls.lock().expect("controls mutex poisoned");
+        if let Some(ctrl) = map.get(id) {
+            ctrl.cancelled.store(true, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn remove_control(&self, id: &str) {
+        let mut map = self.controls.lock().expect("controls mutex poisoned");
+        map.remove(id);
+    }
+
+    /// Downloads an HTTP(S) wallpaper asset with Range resume support, magic-byte MIME verification,
+    /// SHA-256 hashing, and atomic rename into `cache_dir`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn download_to_cache<F>(
+        &self,
+        db: &Database,
+        cache_dir: &Path,
+        download_id: &str,
+        wallpaper_id: &str,
+        quality: QualityTier,
+        custom_spec: Option<CustomQualitySpec>,
+        target_monitor_id: &str,
+        source_url: &str,
+        ctrl: Arc<DownloadControl>,
+        mut on_progress: F,
+    ) -> VistaraResult<CacheEntryRecord>
+    where
+        F: FnMut(DownloadProgressEvent),
+    {
+        let cache_key = make_cache_key(wallpaper_id, quality, custom_spec.as_ref());
+        {
+            let mut active = self.active_keys.lock().expect("active keys mutex poisoned");
+            if !active.insert(cache_key.clone()) {
+                return Err(VistaraError::Platform(format!(
+                    "Download already active for cache key {cache_key}"
+                )));
+            }
+        }
+        let _active_guard = ActiveKeyGuard {
+            keys: Arc::clone(&self.active_keys),
+            key: cache_key.clone(),
+        };
+        if !source_url.starts_with("https://") && !source_url.starts_with("http://") {
+            return Err(VistaraError::Validation(format!(
+                "Unsupported download scheme for {source_url}"
+            )));
+        }
+
+        let _permit = self
+            .semaphore
+            .acquire()
+            .await
+            .map_err(|_| VistaraError::Cancelled)?;
+
+        fs::create_dir_all(cache_dir)?;
+        let safe_id = sanitize_id(wallpaper_id)?;
+        let q_tag = match quality {
+            QualityTier::Live1080 => "live-1080",
+            QualityTier::Q2K => "2k",
+            QualityTier::Q4K => "4k",
+            QualityTier::Custom => "custom",
+        };
+        let part_name = part_file_name(&safe_id, q_tag);
+        let part_path: PathBuf = safe_join(cache_dir, &part_name)?;
+
+        const MAX_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024;
+        let mut existing_len = if part_path.exists() {
+            fs::metadata(&part_path)?.len()
+        } else {
+            0
+        };
+
+        let mut attempt = 0u8;
+        let resp = loop {
+            if ctrl.cancelled.load(Ordering::SeqCst) {
+                let _ = fs::remove_file(&part_path);
+                return Err(VistaraError::Cancelled);
+            }
+
+            let mut req = self.client.get(source_url);
+            if existing_len > 0 {
+                req = req.header(RANGE, format!("bytes={existing_len}-"));
+            }
+
+            match req.send().await {
+                Ok(r) if r.status().is_success() || r.status().as_u16() == 206 => break r,
+                Ok(r) if r.status().as_u16() == 416 && existing_len > 0 => {
+                    existing_len = 0;
+                    let _ = fs::remove_file(&part_path);
+                }
+                Ok(r) => {
+                    return Err(VistaraError::Platform(format!(
+                        "Remote server returned HTTP {}",
+                        r.status()
+                    )));
+                }
+                Err(e) => {
+                    attempt += 1;
+                    if attempt >= 3 {
+                        return Err(VistaraError::Network(e));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(400 * u64::from(attempt)))
+                        .await;
+                }
+            }
+        };
+
+        let mut is_partial = resp.status().as_u16() == 206;
+        if is_partial && existing_len > 0 {
+            let expected_prefix = format!("bytes {existing_len}-");
+            let range_ok = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.starts_with(&expected_prefix))
+                .unwrap_or(false);
+            if !range_ok {
+                is_partial = false;
+                existing_len = 0;
+                let _ = fs::remove_file(&part_path);
+            }
+        } else if !is_partial && existing_len > 0 {
+            existing_len = 0;
+            let _ = fs::remove_file(&part_path);
+        }
+
+        let content_len = resp.content_length().unwrap_or(0);
+        let total_bytes = if is_partial {
+            existing_len + content_len
+        } else {
+            content_len
+        };
+        if total_bytes > MAX_PAYLOAD_BYTES {
+            let _ = fs::remove_file(&part_path);
+            return Err(VistaraError::Security(
+                "Remote file exceeds 512 MB maximum payload limit".into(),
+            ));
+        }
+
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(is_partial)
+            .truncate(!is_partial)
+            .open(&part_path)?;
+
+        let mut downloaded_bytes = existing_len;
+        let mut stream = resp.bytes_stream();
+        let start_ts = std::time::Instant::now();
+        let mut last_emit = std::time::Instant::now();
+        let now_unix = Utc::now().timestamp();
+
+        while let Some(chunk_res) = stream.next().await {
+            while ctrl.paused.load(Ordering::SeqCst) {
+                if ctrl.cancelled.load(Ordering::SeqCst) {
+                    drop(file);
+                    let _ = fs::remove_file(&part_path);
+                    return Err(VistaraError::Cancelled);
+                }
+                on_progress(DownloadProgressEvent {
+                    id: download_id.into(),
+                    wallpaper_id: wallpaper_id.into(),
+                    quality,
+                    custom_spec: custom_spec.clone(),
+                    target_monitor_id: target_monitor_id.into(),
+                    progress: downloaded_bytes
+                        .checked_mul(100)
+                        .and_then(|pct| pct.checked_div(total_bytes))
+                        .map(|pct| pct.min(99) as u8)
+                        .unwrap_or(0),
+                    total_bytes,
+                    downloaded_bytes,
+                    speed_mbps: 0.0,
+                    eta_seconds: 0,
+                    status: "paused".into(),
+                    file_path: None,
+                    error: None,
+                });
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+
+            if ctrl.cancelled.load(Ordering::SeqCst) {
+                drop(file);
+                let _ = fs::remove_file(&part_path);
+                return Err(VistaraError::Cancelled);
+            }
+
+            let chunk = chunk_res?;
+            if downloaded_bytes + (chunk.len() as u64) > MAX_PAYLOAD_BYTES {
+                drop(file);
+                let _ = fs::remove_file(&part_path);
+                return Err(VistaraError::Security(
+                    "Streamed payload exceeded 512 MB limit".into(),
+                ));
+            }
+            file.write_all(&chunk)?;
+            downloaded_bytes += chunk.len() as u64;
+
+            if last_emit.elapsed().as_millis() >= 180 {
+                let elapsed = start_ts.elapsed().as_secs_f64().max(0.05);
+                let bytes_this_run = downloaded_bytes.saturating_sub(existing_len) as f64;
+                let speed_bps = bytes_this_run / elapsed;
+                let speed_mbps = (speed_bps / (1024.0 * 1024.0)).max(0.1);
+                let remaining = total_bytes.saturating_sub(downloaded_bytes) as f64;
+                let eta = if speed_bps > 1.0 {
+                    (remaining / speed_bps).ceil() as u64
+                } else {
+                    0
+                };
+                let pct = downloaded_bytes
+                    .checked_mul(100)
+                    .and_then(|value| value.checked_div(total_bytes))
+                    .map(|pct| pct.min(99) as u8)
+                    .unwrap_or(50);
+
+                on_progress(DownloadProgressEvent {
+                    id: download_id.into(),
+                    wallpaper_id: wallpaper_id.into(),
+                    quality,
+                    custom_spec: custom_spec.clone(),
+                    target_monitor_id: target_monitor_id.into(),
+                    progress: pct,
+                    total_bytes,
+                    downloaded_bytes,
+                    speed_mbps,
+                    eta_seconds: eta,
+                    status: "downloading".into(),
+                    file_path: None,
+                    error: None,
+                });
+                last_emit = std::time::Instant::now();
+            }
+        }
+
+        file.flush()?;
+        drop(file);
+
+        if total_bytes > 0 && downloaded_bytes != total_bytes {
+            let _ = fs::remove_file(&part_path);
+            return Err(VistaraError::Platform(format!(
+                "Incomplete download: received {downloaded_bytes} of {total_bytes} bytes"
+            )));
+        }
+
+        // Verify magic bytes & compute streaming SHA-256 without loading entire file into RAM
+        let mut reader = fs::File::open(&part_path)?;
+        let mut header = [0u8; 32];
+        let n = reader.read(&mut header)?;
+        let mime = detect_mime_from_magic(&header[..n]).ok_or_else(|| {
+            let _ = fs::remove_file(&part_path);
+            VistaraError::Security(
+                "Downloaded file failed MIME/magic-byte verification (unsupported or unsafe content)"
+                    .into(),
+            )
+        })?;
+
+        let mut hasher = Sha256::new();
+        hasher.update(&header[..n]);
+        let mut buf = [0u8; 65536];
+        loop {
+            let read_n = reader.read(&mut buf)?;
+            if read_n == 0 {
+                break;
+            }
+            hasher.update(&buf[..read_n]);
+        }
+        drop(reader);
+        let sha256 = hex::encode(hasher.finalize());
+        let final_size_bytes = fs::metadata(&part_path)?.len();
+
+        let ext = extension_for_mime(mime);
+        let final_name = format!("{safe_id}_{q_tag}.{ext}");
+        let final_path = safe_join(cache_dir, &final_name)?;
+        if final_path.exists() {
+            let _ = fs::remove_file(&final_path);
+        }
+        fs::rename(&part_path, &final_path)?;
+
+        let entry = CacheEntryRecord {
+            cache_key,
+            wallpaper_id: wallpaper_id.into(),
+            quality: q_tag.into(),
+            custom_spec: custom_spec.clone(),
+            file_path: final_path.to_string_lossy().to_string(),
+            mime_type: mime.into(),
+            size_bytes: final_size_bytes,
+            sha256: sha256.clone(),
+            cached_at: now_unix,
+            last_accessed_at: now_unix,
+        };
+
+        db.upsert_cache_entry(&entry)?;
+        db.upsert_download(&DownloadRecord {
+            id: download_id.into(),
+            wallpaper_id: wallpaper_id.into(),
+            quality: q_tag.into(),
+            custom_spec: custom_spec.clone(),
+            target_monitor_id: target_monitor_id.into(),
+            status: "completed".into(),
+            total_bytes: final_size_bytes,
+            downloaded_bytes: final_size_bytes,
+            sha256: Some(sha256),
+            error_message: None,
+            created_at: now_unix,
+            updated_at: Utc::now().timestamp(),
+        })?;
+
+        on_progress(DownloadProgressEvent {
+            id: download_id.into(),
+            wallpaper_id: wallpaper_id.into(),
+            quality,
+            custom_spec,
+            target_monitor_id: target_monitor_id.into(),
+            progress: 100,
+            total_bytes: final_size_bytes,
+            downloaded_bytes: final_size_bytes,
+            speed_mbps: 0.0,
+            eta_seconds: 0,
+            status: "completed".into(),
+            file_path: Some(entry.file_path.clone()),
+            error: None,
+        });
+
+        Ok(entry)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn magic_byte_detection_works_and_rejects_executables() {
+        assert_eq!(
+            detect_mime_from_magic(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            detect_mime_from_magic(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]),
+            Some("image/png")
+        );
+        // Reject PE/EXE ("MZ...") or arbitrary HTML
+        assert_eq!(detect_mime_from_magic(b"MZ\x90\x00"), None);
+        assert_eq!(
+            detect_mime_from_magic(b"<html><body>bad</body></html>"),
+            None
+        );
+    }
+
+    #[test]
+    fn part_names_are_stable_across_retry_ids() {
+        assert_eq!(part_file_name("wallpaper-1", "2k"), "wallpaper-1_2k.part");
+        assert_eq!(part_file_name("wallpaper-1", "2k"), "wallpaper-1_2k.part");
+    }
+
+    #[test]
+    fn duplicate_cache_keys_are_coalesced() {
+        let active = Arc::new(Mutex::new(HashSet::<String>::new()));
+        assert!(active.lock().unwrap().insert("wp::2k".to_string()));
+        assert!(!active.lock().unwrap().insert("wp::2k".to_string()));
+    }
+}

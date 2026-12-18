@@ -1,0 +1,88 @@
+import { describe, expect, it } from 'vitest'
+import { WALLPAPERS } from '../../data/catalog'
+import { filterWallpapers } from '../filterWallpapers'
+import { estimateCustomSizeMb } from '../../components/ui/QualitySelector'
+import { defaultCustomization, formatQualityLabel, makeCacheKey } from '../../state/VistaraContext'
+import { computeDropdownPosition } from '../../components/ui/Select'
+
+describe('Vistara core frontend helpers', () => {
+  it('filters wallpapers by kind, aspect ratio, and query', () => {
+    const liveOnly = filterWallpapers(
+      WALLPAPERS,
+      {
+        query: '',
+        kind: 'all',
+        category: 'All',
+        aspectRatio: 'all',
+        minResolution: 'all',
+        sort: 'trending',
+        provider: 'all',
+      },
+      'live'
+    )
+    expect(liveOnly.length).toBeGreaterThan(0)
+    expect(liveOnly.every((w) => w.kind === 'live')).toBe(true)
+
+    const ultrawide = filterWallpapers(WALLPAPERS, {
+      query: 'fjord',
+      kind: 'all',
+      category: 'All',
+      aspectRatio: '21:9',
+      minResolution: 'all',
+      sort: 'trending',
+      provider: 'all',
+    })
+    expect(ultrawide.length).toBe(1)
+    expect(ultrawide[0].id).toBe('nordic-fjord-mist')
+  })
+
+  it('estimates custom quality size proportionally without returning zero', () => {
+    const mb1080 = estimateCustomSizeMb({ width: 1920, height: 1080, fps: 30 }, 100, true)
+    const mb4k = estimateCustomSizeMb({ width: 3840, height: 2160, fps: 60 }, 100, true)
+    expect(mb1080).toBeGreaterThanOrEqual(4)
+    expect(mb4k).toBe(100)
+    expect(mb1080).toBeLessThan(mb4k)
+  })
+
+  it('formats quality labels and cache keys deterministically', () => {
+    expect(formatQualityLabel('live-1080')).toBe('Live 1080')
+    expect(formatQualityLabel('2k')).toBe('2K')
+    expect(formatQualityLabel('4k')).toBe('4K')
+    expect(formatQualityLabel('custom', { width: 3440, height: 1440, fps: 60 })).toBe(
+      'Custom 3440×1440'
+    )
+    expect(makeCacheKey('obsidian-ridges', '4k')).toBe('obsidian-ridges::4k')
+    expect(
+      makeCacheKey('obsidian-ridges', 'custom', { width: 2560, height: 1080, fps: 60 })
+    ).toBe('obsidian-ridges::custom::2560x1080@60')
+  })
+
+  it('creates clean default customization presets', () => {
+    const preset = defaultCustomization('obsidian-ridges')
+    expect(preset.wallpaperId).toBe('obsidian-ridges')
+    expect(preset.brightness).toBe(1)
+    expect(preset.blurPx).toBe(0)
+    expect(preset.mouseInteractive).toBe(true)
+  })
+
+  it('computes fixed portal dropdown position without viewport clipping', () => {
+    const normal = computeDropdownPosition(
+      { top: 100, bottom: 132, left: 200, right: 360, width: 160 },
+      1280,
+      800,
+      4
+    )
+    expect(normal.openUpward).toBe(false)
+    expect(normal.top).toBe(138)
+    expect(normal.left).toBe(200)
+
+    const nearBottom = computeDropdownPosition(
+      { top: 730, bottom: 762, left: 1180, right: 1270, width: 140 },
+      1280,
+      800,
+      5
+    )
+    expect(nearBottom.openUpward).toBe(true)
+    expect(nearBottom.left).toBeLessThanOrEqual(1280 - nearBottom.minWidth - 8)
+  })
+})

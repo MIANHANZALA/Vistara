@@ -1,0 +1,22 @@
+# Vistara — Bug Backlog
+
+| ID | Severity | Module | Description | Status |
+|---|---|---|---|---|
+| BUG-001 | High | `platform/windows.rs` | `attach_window_to_desktop` did not validate `IsWindow(hwnd)`, ignored `SetParent`/`SetWindowPos` failures, and used unchecked subtraction for virtual coordinates. | Fixed (v0.2.0) |
+| BUG-002 | High | `downloads/mod.rs` | `206 Partial Content` did not verify `Content-Range` offset, buffered whole file in memory for SHA-256, and lacked max payload size / `Content-Length` completion check. | Fixed (v0.2.0) |
+| BUG-003 | Medium | `downloads/mod.rs` | `download_id` was not sanitized before building `.part` filename. | Fixed (v0.2.0) |
+| BUG-004 | Medium | `plugins/mod.rs` | Plugin `entry` path did not check symlink canonicalization against `plugin_dir`. | Fixed (v0.2.0) |
+| BUG-005 | High | `engine/mod.rs`, `platform/windows.rs` | Live hosts did not re-attach after Explorer restart or reposition/reconcile on display hot-plug; missing static `file_path` silently returned `Ok`. | Fixed (v0.3.0) |
+| BUG-006 | High | `platform/windows.rs` | Monitor IDs used enumeration order (`display-{idx}`) instead of stable `szDevice` names; static wallpaper lacked no-upscale target sizing. | Fixed (v0.3.0) |
+| BUG-007 | Medium | `downloads/mod.rs`, `commands.rs` | `.part` filenames used random UUIDs preventing cross-request resume; simultaneous downloads for the same `cache_key` were not coalesced. | Fixed (v0.3.0) |
+| BUG-008 | Medium | `catalog/mod.rs`, `commands.rs` | Selecting `provider == "wallhaven"` when offline returned an empty list instead of falling back to Vistara Open/cached catalog with a provider note. | Fixed (v0.3.0) |
+| BUG-009 | Medium | `lib.rs`, `engine/mod.rs`, `commands.rs` | Auto-pause lacked workstation lock detection; manual unpause could override active auto-pause; per-monitor `paused` did not sync to live hosts; `--minimized` CLI flag was unhandled. | Fixed (v0.3.0) |
+| BUG-010 | High | `tauri.conf.json` | MSI bundler failed with TLS `InternalError` downloading WebView2 bootstrapper (`embedBootstrapper`). Switched to `webviewInstallMode: "skip"`. | Fixed (v0.3.0) |
+| BUG-011 | Low | `commands.rs`, `downloads/mod.rs`, `engine/mod.rs` | `cargo clippy` reported 6 warnings. | Fixed (v0.3.0) |
+| BUG-013 | High | `src/components/ui/Select.tsx` | Filter & settings dropdowns rendered inside overflow-clipped containers and were obscured by wallpaper cards. Fixed via React `createPortal(..., document.body)` with `position: fixed`, viewport clamping, and upward auto-flip. | Fixed (v1.0.0-rc.1) |
+| BUG-014 | High | `library/mod.rs`, `platform/windows.rs`, `TopBar.tsx` | Missing PC wallpaper import flow. Added native `IFileOpenDialog` picker, magic-byte/size validation, SHA-256 managed copy to `%LOCALAPPDATA%\Vistara\library\`, SQLite v3 `imported_wallpapers`, and safe removal preserving original files. | Fixed (v1.0.0-rc.1) |
+| BUG-015 | High | `config.rs`, `platform/windows.rs`, `engine/mod.rs` | Performance Profile & GPU Preference only saved to DB without affecting engine behavior. Added `EffectiveEngineConfig` (FPS, render scale, particle cap, blur gate) and `HKCU\Software\Microsoft\DirectX\UserGpuPreferences` registration + live sync. | Fixed (v1.0.0-rc.1) |
+| BUG-016 | Critical | `engine/mod.rs`, `commands.rs`, `src/live/main.ts` | Download & Apply flashed a visible temporary window before `WorkerW` attachment and swallowed async apply errors. Fixed via `.visible(false)` window creation, `?monitor=` pull via `get_live_host_payload`, and `"failed"` progress error propagation. | Fixed (v1.0.0-rc.1) |
+| BUG-017 | Medium | `Sidebar.tsx`, `App.tsx`, `CollectionsView.tsx` | Playlists lacked a dedicated sidebar navigation item. Added `Playlists` item in Sidebar Library section routing directly to the Playlists editor. | Fixed (v1.0.0-rc.1) |
+| BUG-018 | Info | `engine/mod.rs`, `live/main.ts` | Native `wgpu`/`libmpv` video decoder, WASAPI audio loopback, and per-process GPU % telemetry remain deferred; live rendering uses WebView2 `WorkerW` host. | Known Limitation |
+| BUG-019 | Critical | `db/mod.rs`, `commands.rs` | Cache cleanup (`clear_all_cache`, `clear_unused_cache`, `delete_cache_item`) and `prune_cache_to_limit` could delete `%LOCALAPPDATA%\Vistara\library\*` files belonging to `imported_wallpapers`, leaving orphaned DB rows. Excluded imported wallpaper IDs from cache pruning, integrity cleanup, and cache clear commands, and added Rust regression tests. | Fixed (v1.0.0) |

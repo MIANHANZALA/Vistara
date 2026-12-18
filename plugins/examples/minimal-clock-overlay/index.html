@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Minimal Clock Overlay</title>
+    <style>
+      html, body {
+        margin: 0; height: 100%; display: flex; align-items: center; justify-content: center;
+        background: radial-gradient(circle at 30% 25%, #1d2536, #0d1016 70%);
+        color: #e8ebf0; font-family: system-ui, sans-serif;
+      }
+      .card {
+        padding: 28px 36px; border-radius: 22px;
+        border: 1px solid rgba(225, 232, 245, 0.16);
+        background: rgba(17, 20, 27, 0.65); backdrop-filter: blur(18px);
+        text-align: center;
+      }
+      .time { font-size: 56px; font-weight: 700; letter-spacing: -0.03em; }
+      .meta { margin-top: 8px; font-family: monospace; font-size: 13px; color: #8f96a4; }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <div id="clock" class="time">00:00</div>
+      <div id="metrics" class="meta">Vistara Plugin API v1.0</div>
+    </div>
+    <script>
+      const clock = document.getElementById('clock');
+      const metrics = document.getElementById('metrics');
+      function updateClock() {
+        const d = new Date();
+        clock.textContent = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      }
+      updateClock();
+      setInterval(updateClock, 1000);
+      window.addEventListener('message', (e) => {
+        if (e.data && e.data.type === 'vistara:metrics') {
+          const m = e.data.metrics;
+          metrics.textContent = `CPU ${m.cpuUsagePct.toFixed(1)}% · RAM ${m.memoryUsedMb} MB`;
+        }
+      });
+    </script>
+  </body>
+</html>

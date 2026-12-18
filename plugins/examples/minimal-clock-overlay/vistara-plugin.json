@@ -1,0 +1,11 @@
+{
+  "id": "minimal-clock-overlay",
+  "name": "Minimal Clock Overlay",
+  "version": "1.0.0",
+  "apiVersion": "1.0",
+  "author": "Vistara Examples",
+  "kind": "html",
+  "entry": "index.html",
+  "permissions": ["mouse_input", "system_metrics"],
+  "description": "Sandboxed HTML/CSS/JS clock and live CPU/RAM badge example plugin."
+}
