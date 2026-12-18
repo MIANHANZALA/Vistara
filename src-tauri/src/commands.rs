@@ -18,7 +18,7 @@ use crate::db::{
 };
 use crate::downloads::{make_cache_key, DownloadManager};
 use crate::engine::{
-    ApplyWallpaperRequest, EngineStatus, MonitorView, SystemMetrics, WallpaperEngine,
+    ApplyWallpaperRequest, EngineStatus, LiveHostDiagnostics, MonitorView, RuntimeDiagnostics, SystemMetrics, WallpaperEngine,
 };
 use crate::platform::{self, FitMode};
 use crate::playlists::pick_next_playlist_item;
@@ -213,8 +213,23 @@ pub async fn apply_wallpaper(
         .clone();
     state
         .engine
-        .apply(&app, &state.db, &cfg, request)
+        .apply_and_verify(&app, &state.db, &cfg, request).await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn remove_wallpaper(app: AppHandle, state: State<'_, AppState>, monitor_id: Option<String>) -> Result<EngineStatus, String> {
+    state.engine.remove_wallpaper(&app, &state.db, monitor_id.as_deref()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn report_live_host_diagnostics(state: State<'_, AppState>, report: LiveHostDiagnostics) {
+    state.engine.record_host_diagnostics(report);
+}
+
+#[tauri::command]
+pub fn get_runtime_diagnostics(state: State<'_, AppState>) -> Result<RuntimeDiagnostics, String> {
+    Ok(state.engine.get_runtime_diagnostics())
 }
 
 #[tauri::command]

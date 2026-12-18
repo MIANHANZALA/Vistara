@@ -239,6 +239,35 @@ export interface EngineStatusDTO {
   activeMonitors: number
   liveHosts?: number
   note: string
+  appliedWidth?: number | null
+  appliedHeight?: number | null
+  appliedFps?: number | null
+  verified?: boolean
+}
+
+export interface LiveHostDiagnostics {
+  monitorId: string
+  wallpaperId: string
+  applyStatus: string
+  hwnd?: number | null
+  attached: boolean
+  requestedWidth: number
+  requestedHeight: number
+  actualWidth: number
+  actualHeight: number
+  requestedFps: number
+  actualFps: number
+  renderer: string
+  videoState: string
+  lastError?: string | null
+  updatedAt: number
+}
+
+export interface RuntimeDiagnostics {
+  hosts: LiveHostDiagnostics[]
+  activeLiveHosts: number
+  webviewProcessCount: number
+  lastLifecycleError?: string | null
 }
 
 export interface SearchFilters {
@@ -281,5 +310,5 @@ export interface ToastMessage {
   id: string
   title: string
   detail?: string
-  tone?: 'neutral' | 'success' | 'info'
+  tone?: 'neutral' | 'success' | 'info' | 'error'
 }

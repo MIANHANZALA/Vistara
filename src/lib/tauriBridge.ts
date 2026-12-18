@@ -12,6 +12,7 @@ import type {
   PlaylistRecord,
   QualityTier,
   RendererCapabilities,
+  RuntimeDiagnostics,
   SystemMetrics,
   Wallpaper,
   WallpaperCustomization,
@@ -140,6 +141,25 @@ export async function applyWallpaperToEngine(params: {
 }): Promise<EngineStatusDTO | null> {
   const res = await applyWallpaperToEngineDetailed(params)
   return res?.ok ? res.status : null
+}
+
+export async function removeWallpaperFromEngine(
+  monitorId: string | null
+): Promise<ApplyWallpaperResult | null> {
+  if (!isTauriRuntime()) return null
+  try {
+    const { invoke } = await import('@tauri-apps/api/core')
+    const status = await invoke<EngineStatusDTO>('remove_wallpaper', { monitorId })
+    return { ok: true, status }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    console.warn('[tauriBridge] remove_wallpaper failed:', message)
+    return { ok: false, error: message }
+  }
+}
+
+export async function getRuntimeDiagnosticsIPC(): Promise<RuntimeDiagnostics | null> {
+  return invokeSafe<RuntimeDiagnostics>('get_runtime_diagnostics')
 }
 
 export async function setEnginePlaybackPaused(paused: boolean): Promise<EngineStatusDTO | null> {

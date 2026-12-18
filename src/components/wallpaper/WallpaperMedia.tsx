@@ -7,6 +7,8 @@ export function isLocalWallpaper(wp: Pick<Wallpaper, 'sourceType' | 'provider'>)
   return wp.sourceType === 'local' || wp.provider === 'local-import'
 }
 
+const videoPosterCache = new Map<string, string>()
+
 function mapObjectFitClass(fitMode?: FitMode): string {
   switch (fitMode) {
     case 'fit':
@@ -57,6 +59,9 @@ export default function WallpaperMedia({
       : wallpaper.thumbnailUrl || wallpaper.imageUrl
 
   const [loadFailed, setLoadFailed] = useState(false)
+  const [posterUrl, setPosterUrl] = useState<string | null>(() =>
+    mediaSrc ? videoPosterCache.get(mediaSrc) ?? null : null
+  )
   const [docHidden, setDocHidden] = useState(() =>
     typeof document !== 'undefined' ? document.hidden : false
   )
@@ -70,10 +75,19 @@ export default function WallpaperMedia({
 
   useEffect(() => {
     setLoadFailed(false)
+    setPosterUrl(mediaSrc ? videoPosterCache.get(mediaSrc) ?? null : null)
   }, [wallpaper.id, mediaSrc, wallpaper.fileMissing])
 
+  const shouldMountLiveVideo =
+    isLocalVideo &&
+    !wallpaper.fileMissing &&
+    Boolean(mediaSrc) &&
+    (mode === 'detail' ||
+      (mode === 'card' && hovered && !globalPlaybackPaused && !docHidden) ||
+      !posterUrl)
+
   useEffect(() => {
-    if (!isLocalVideo) return
+    if (!shouldMountLiveVideo) return
     const el = videoRef.current
     if (!el) return
 
@@ -100,7 +114,7 @@ export default function WallpaperMedia({
     } else {
       el.pause()
     }
-  }, [isLocalVideo, mode, hovered, globalPlaybackPaused, docHidden, muted, volume, speed, mediaSrc])
+  }, [shouldMountLiveVideo, mode, hovered, globalPlaybackPaused, docHidden, muted, volume, speed, mediaSrc])
 
   if (wallpaper.fileMissing || loadFailed || !mediaSrc) {
     const isMissing = Boolean(wallpaper.fileMissing)
@@ -131,6 +145,17 @@ export default function WallpaperMedia({
   const fitClass = mode === 'detail' ? mapObjectFitClass(fitMode) : 'object-cover'
 
   if (isLocalVideo) {
+    if (mode !== 'detail' && posterUrl && !(mode === 'card' && hovered && !globalPlaybackPaused && !docHidden)) {
+      return (
+        <img
+          src={posterUrl}
+          alt={wallpaper.title}
+          style={{ filter, ...style }}
+          className={cn('size-full', fitClass, className)}
+        />
+      )
+    }
+
     return (
       <video
         ref={videoRef}
@@ -145,7 +170,27 @@ export default function WallpaperMedia({
             try {
               v.currentTime = 0.1
             } catch {
-              // ignore seek errors on unseekable streams
+              // ignore seek errors
+            }
+          }
+        }}
+        onSeeked={(e) => {
+          if (mode === 'detail' || posterUrl || !mediaSrc) return
+          const v = e.currentTarget
+          if (v.videoWidth > 0 && v.videoHeight > 0) {
+            try {
+              const canvas = document.createElement('canvas')
+              canvas.width = 320
+              canvas.height = Math.max(180, Math.round((320 * v.videoHeight) / v.videoWidth))
+              const ctx = canvas.getContext('2d')
+              if (ctx) {
+                ctx.drawImage(v, 0, 0, canvas.width, canvas.height)
+                const dataUrl = canvas.toDataURL('image/jpeg', 0.78)
+                videoPosterCache.set(mediaSrc, dataUrl)
+                setPosterUrl(dataUrl)
+              }
+            } catch {
+              // ignore tainted canvas on cross-origin streams
             }
           }
         }}

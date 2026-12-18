@@ -12,7 +12,6 @@ import { INITIAL_CACHE, INITIAL_MONITORS, WALLPAPERS } from '../data/catalog'
 import { estimateCustomSizeMb } from '../components/ui/QualitySelector'
 import {
   advanceActivePlaylistIPC,
-  applyWallpaperToEngine,
   applyWallpaperToEngineDetailed,
   clearAllCacheIPC,
   clearUnusedCacheIPC,
@@ -23,6 +22,7 @@ import {
   getEffectiveEngineConfig,
   getFavoritesIPC,
   getRendererCapabilities,
+  getRuntimeDiagnosticsIPC,
   getSettingsIPC,
   getWallpaperCustomizationIPC,
   importLocalWallpaperIPC,
@@ -39,6 +39,7 @@ import {
   refreshMonitors as refreshMonitorsIPC,
   removeImportedWallpaperIPC,
   removePluginIPC,
+  removeWallpaperFromEngine,
   resetWallpaperCustomizationIPC,
   resumeDownloadIPC,
   cancelDownloadIPC,
@@ -71,6 +72,7 @@ import type {
   PlaylistRecord,
   QualityTier,
   RendererCapabilities,
+  RuntimeDiagnostics,
   SearchFilters,
   SystemMetrics,
   ToastMessage,
@@ -258,6 +260,10 @@ interface VistaraContextValue {
     monitorTarget?: string | 'all',
     options?: { fitMode?: FitMode; volume?: number; muted?: boolean; speed?: number; mouseInteractive?: boolean }
   ) => void
+  removeWallpaper: (monitorTarget?: string | 'all') => Promise<void>
+  applyingWallpaperId: string | null
+  runtimeDiagnostics: RuntimeDiagnostics | null
+  refreshRuntimeDiagnostics: () => Promise<void>
   applyCachedWallpaper: (
     wallpaperId: string,
     quality: QualityTier,
@@ -331,6 +337,8 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
   const [systemMetrics, setSystemMetrics] = useState<SystemMetrics | null>(null)
   const [settings, setSettings] = useState<AppSettings>(initial.settings)
   const [globalPlaybackPaused, setGlobalPlaybackPaused] = useState(false)
+  const [applyingWallpaperId, setApplyingWallpaperId] = useState<string | null>(null)
+  const [runtimeDiagnostics, setRuntimeDiagnostics] = useState<RuntimeDiagnostics | null>(null)
   const [toasts, setToasts] = useState<ToastMessage[]>([])
 
   const pushToast = useCallback(
@@ -621,6 +629,11 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
 
   const applyingLocalRef = useRef<Set<string>>(new Set())
 
+  const refreshRuntimeDiagnostics = useCallback(async () => {
+    const diag = await getRuntimeDiagnosticsIPC()
+    if (diag) setRuntimeDiagnostics(diag)
+  }, [])
+
   const applyLocalWallpaper = useCallback(
     (
       wallpaper: Wallpaper,
@@ -631,9 +644,9 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
     ) => {
       if (wallpaper.fileMissing) {
         pushToast(
-          'Local wallpaper file is missing',
-          wallpaper.localFilePath ?? wallpaper.title,
-          'neutral'
+          'Failed to apply wallpaper',
+          `Local file missing: ${wallpaper.localFilePath ?? wallpaper.title}`,
+          'error'
         )
         return
       }
@@ -651,6 +664,7 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
 
       if (isTauriRuntime()) {
         applyingLocalRef.current.add(opKey)
+        setApplyingWallpaperId(wallpaper.id)
         void applyWallpaperToEngineDetailed({
           wallpaper,
           monitorId: monitorTarget === 'all' ? null : monitorTarget,
@@ -666,22 +680,29 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
           .then((res) => {
             if (!res || !res.ok) {
               pushToast(
-                'Failed to apply local wallpaper',
-                res && !res.ok ? res.error : wallpaper.title
+                'Failed to apply wallpaper',
+                res && !res.ok ? res.error : wallpaper.title,
+                'error'
               )
               return
             }
             void fetchMonitors().then((mons) => {
               if (mons && mons.length > 0) setMonitors(mons)
             })
+            void refreshRuntimeDiagnostics()
+            const appliedDim =
+              res.status.appliedWidth && res.status.appliedHeight
+                ? `${res.status.appliedWidth}×${res.status.appliedHeight}${res.status.appliedFps ? ` @ ${res.status.appliedFps} FPS` : ''}`
+                : formatQualityLabel(quality, customSpec)
             pushToast(
-              `Applied ${wallpaper.title}`,
-              `${formatQualityLabel(quality, customSpec)} · ${targetLabel}`,
+              'Wallpaper applied successfully.',
+              `${wallpaper.title} · ${appliedDim} · ${targetLabel}`,
               'success'
             )
           })
           .finally(() => {
             applyingLocalRef.current.delete(opKey)
+            setApplyingWallpaperId((prev) => (prev === wallpaper.id ? null : prev))
           })
         return
       }
@@ -700,12 +721,46 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
         })
       )
       pushToast(
-        `Applied ${wallpaper.title}`,
-        `${formatQualityLabel(quality, customSpec)} · ${targetLabel}`,
+        'Wallpaper applied successfully.',
+        `${wallpaper.title} · ${formatQualityLabel(quality, customSpec)} · ${targetLabel}`,
         'success'
       )
     },
-    [monitors, pushToast, settings.muted, settings.volume, targetMonitorId]
+    [monitors, pushToast, refreshRuntimeDiagnostics, settings.muted, settings.volume, targetMonitorId]
+  )
+
+  const removeWallpaper = useCallback(
+    async (monitorTarget: string | 'all' = 'all') => {
+      const targetLabel =
+        monitorTarget === 'all'
+          ? 'All Monitors'
+          : monitors.find((m) => m.id === monitorTarget)?.name ?? 'Display'
+
+      if (isTauriRuntime()) {
+        const res = await removeWallpaperFromEngine(monitorTarget === 'all' ? null : monitorTarget)
+        if (!res || !res.ok) {
+          pushToast(
+            'Failed to remove wallpaper',
+            res && !res.ok ? res.error : targetLabel,
+            'error'
+          )
+          return
+        }
+        const mons = await fetchMonitors()
+        if (mons && mons.length > 0) setMonitors(mons)
+        void refreshRuntimeDiagnostics()
+        pushToast('Wallpaper removed from desktop.', targetLabel, 'success')
+        return
+      }
+
+      setMonitors((prev) =>
+        prev.map((m) =>
+          monitorTarget === 'all' || m.id === monitorTarget ? { ...m, activeWallpaperId: '' } : m
+        )
+      )
+      pushToast('Wallpaper removed from desktop.', targetLabel, 'success')
+    },
+    [monitors, pushToast, refreshRuntimeDiagnostics]
   )
 
   const applyCachedWallpaper = useCallback(
@@ -736,6 +791,52 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
       const key = makeCacheKey(wallpaperId, quality, customSpec)
       const cacheEntry = cached.find((c) => c.key === key)
 
+      const targetLabel =
+        monitorTarget === 'all'
+          ? 'All Monitors'
+          : monitors.find((m) => m.id === monitorTarget)?.name ?? 'Display'
+
+      if (isTauriRuntime()) {
+        setApplyingWallpaperId(wallpaperId)
+        void applyWallpaperToEngineDetailed({
+          wallpaper: wp,
+          monitorId: monitorTarget === 'all' ? null : monitorTarget,
+          quality,
+          customSpec: customSpec ?? settings.customQualitySpec,
+          fitMode: fitMode ?? 'fill',
+          filePath: cacheEntry?.filePath,
+          volume: settings.volume,
+          muted: settings.muted,
+        })
+          .then((res) => {
+            if (!res || !res.ok) {
+              pushToast(
+                'Failed to apply wallpaper',
+                res && !res.ok ? res.error : wp.title,
+                'error'
+              )
+              return
+            }
+            void fetchMonitors().then((mons) => {
+              if (mons && mons.length > 0) setMonitors(mons)
+            })
+            void refreshRuntimeDiagnostics()
+            const appliedDim =
+              res.status.appliedWidth && res.status.appliedHeight
+                ? `${res.status.appliedWidth}×${res.status.appliedHeight}${res.status.appliedFps ? ` @ ${res.status.appliedFps} FPS` : ''}`
+                : formatQualityLabel(quality, customSpec)
+            pushToast(
+              'Wallpaper applied successfully.',
+              `${wp.title} · ${appliedDim} · ${targetLabel}`,
+              'success'
+            )
+          })
+          .finally(() => {
+            setApplyingWallpaperId((prev) => (prev === wallpaperId ? null : prev))
+          })
+        return
+      }
+
       setMonitors((prev) =>
         prev.map((m) => {
           const matches = monitorTarget === 'all' || m.id === monitorTarget
@@ -749,25 +850,9 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
           }
         })
       )
-
-      void applyWallpaperToEngine({
-        wallpaper: wp,
-        monitorId: monitorTarget === 'all' ? null : monitorTarget,
-        quality,
-        customSpec: customSpec ?? settings.customQualitySpec,
-        fitMode: fitMode ?? 'fill',
-        filePath: cacheEntry?.filePath,
-        volume: settings.volume,
-        muted: settings.muted,
-      })
-
-      const targetLabel =
-        monitorTarget === 'all'
-          ? 'All Monitors'
-          : monitors.find((m) => m.id === monitorTarget)?.name ?? 'Display'
       pushToast(
-        `Applied ${wp.title}`,
-        `${formatQualityLabel(quality, customSpec)} · ${targetLabel}`,
+        'Wallpaper applied successfully.',
+        `${wp.title} · ${formatQualityLabel(quality, customSpec)} · ${targetLabel}`,
         'success'
       )
     },
@@ -778,6 +863,7 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
       importedWallpapers,
       monitors,
       pushToast,
+      refreshRuntimeDiagnostics,
       settings.customQualitySpec,
       settings.muted,
       settings.volume,
@@ -817,32 +903,38 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
       }
 
       if (isTauriRuntime()) {
+        setApplyingWallpaperId(wallpaper.id)
         void startDownloadIPC({
           wallpaper,
           quality,
           customSpec,
           targetMonitorId: monitorTarget,
           autoApply: true,
-        }).then((res) => {
-          if (res === 'builtin-applied' || res === 'cached-applied' || res === 'local-applied') {
-            void fetchMonitors().then((mons) => {
-              if (mons && mons.length > 0) setMonitors(mons)
-            })
-            pushToast(
-              `Applied ${wallpaper.title}`,
-              formatQualityLabel(quality, customSpec),
-              'success'
-            )
-          } else if (res) {
-            pushToast(
-              `Downloading ${wallpaper.title}`,
-              `${formatQualityLabel(quality, customSpec)} · Auto-apply enabled`,
-              'info'
-            )
-          } else {
-            pushToast('Failed to start download', wallpaper.title)
-          }
         })
+          .then((res) => {
+            if (res === 'builtin-applied' || res === 'cached-applied' || res === 'local-applied') {
+              void fetchMonitors().then((mons) => {
+                if (mons && mons.length > 0) setMonitors(mons)
+              })
+              void refreshRuntimeDiagnostics()
+              pushToast(
+                'Wallpaper applied successfully.',
+                `${wallpaper.title} · ${formatQualityLabel(quality, customSpec)}`,
+                'success'
+              )
+            } else if (res) {
+              pushToast(
+                `Downloading ${wallpaper.title}`,
+                `${formatQualityLabel(quality, customSpec)} · Auto-apply enabled`,
+                'info'
+              )
+            } else {
+              pushToast('Failed to apply wallpaper', wallpaper.title, 'error')
+            }
+          })
+          .finally(() => {
+            setApplyingWallpaperId((prev) => (prev === wallpaper.id ? null : prev))
+          })
         return
       }
 
@@ -880,7 +972,7 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
         'info'
       )
     },
-    [applyCachedWallpaper, applyLocalWallpaper, cached, pushToast, targetMonitorId]
+    [applyCachedWallpaper, applyLocalWallpaper, cached, pushToast, refreshRuntimeDiagnostics, targetMonitorId]
   )
 
   const applyRef = useRef(applyCachedWallpaper)
@@ -1316,6 +1408,10 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
     getActiveDownload,
     downloadAndApply,
     applyLocalWallpaper,
+    removeWallpaper,
+    applyingWallpaperId,
+    runtimeDiagnostics,
+    refreshRuntimeDiagnostics,
     applyCachedWallpaper,
     pauseDownload,
     resumeDownload,

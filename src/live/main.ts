@@ -75,6 +75,52 @@ let state: LiveHostPayload = {
 }
 
 let convertFileSrcFn: ((filePath: string) => string) | null = null
+let invokeFn: (<T>(cmd: string, args?: Record<string, unknown>) => Promise<T>) | null = null
+let measuredFps = 0
+let fpsCounter = 0
+let fpsWindowStart = 0
+let videoPlaybackState = 'idle'
+let lastVideoError: string | null = null
+
+function reportHostDiagnostics(applyStatus = 'active', errorOverride?: string | null) {
+  if (!invokeFn) return
+  const isVideo = state.renderer === 'video' && Boolean(state.mediaUrl)
+  const actualW = isVideo
+    ? videoEl.videoWidth || Math.round(window.innerWidth)
+    : isGlActive()
+      ? glCanvas.width
+      : Math.round(window.innerWidth)
+  const actualH = isVideo
+    ? videoEl.videoHeight || Math.round(window.innerHeight)
+    : isGlActive()
+      ? glCanvas.height
+      : Math.round(window.innerHeight)
+
+  const report = {
+    monitorId: state.monitorId,
+    wallpaperId: state.wallpaperId,
+    applyStatus,
+    hwnd: null,
+    attached: true,
+    requestedWidth: state.targetWidth ?? Math.round(window.innerWidth),
+    requestedHeight: state.targetHeight ?? Math.round(window.innerHeight),
+    actualWidth: actualW,
+    actualHeight: actualH,
+    requestedFps: state.fps,
+    actualFps: state.paused
+      ? 0
+      : isVideo
+        ? videoPlaybackState === 'playing'
+          ? state.fps
+          : 0
+        : Number(measuredFps.toFixed(1)),
+    renderer: state.renderer,
+    videoState: isVideo ? videoPlaybackState : 'n/a',
+    lastError: errorOverride ?? lastVideoError,
+    updatedAt: Math.floor(Date.now() / 1000),
+  }
+  void invokeFn('report_live_host_diagnostics', { report }).catch(() => {})
+}
 
 function resolveLiveMediaUrl(raw?: string): string | undefined {
   if (!raw) return undefined
@@ -382,10 +428,13 @@ function startLoop() {
 function syncLayerVisibility() {
   if (state.wallpaperId !== lastWallpaperId && state.transition !== 'instant') {
     const dur = Math.max(120, Math.min(2500, state.transitionMs ?? 450))
-    stageEl.style.transition = `opacity ${dur}ms cubic-bezier(0.16, 1, 0.3, 1), filter 180ms ease`
+    stageEl.style.transition = `opacity ${dur}ms cubic-bezier(0.16, 1, 0.3, 1)`
     stageEl.style.opacity = '0.25'
     window.setTimeout(() => {
       stageEl.style.opacity = '1'
+      window.setTimeout(() => {
+        stageEl.style.transition = ''
+      }, dur + 30)
     }, 40)
   }
   lastWallpaperId = state.wallpaperId
@@ -419,7 +468,9 @@ function syncLayerVisibility() {
   }
 
   if (isVideo && resolvedMediaUrl) {
+    lastVideoError = null
     if (videoEl.src !== resolvedMediaUrl) {
+      videoPlaybackState = 'loading'
       videoEl.src = resolvedMediaUrl
     }
     videoEl.style.objectFit = mapObjectFit(state.fitMode)
@@ -427,6 +478,7 @@ function syncLayerVisibility() {
     videoEl.volume = state.volume
     videoEl.playbackRate = state.speed
     if (state.paused || document.hidden) {
+      videoPlaybackState = 'paused'
       videoEl.pause()
     } else {
       void videoEl.play().catch(() => {
@@ -437,6 +489,8 @@ function syncLayerVisibility() {
       })
     }
   } else if (videoEl.hasAttribute('src')) {
+    videoPlaybackState = 'idle'
+    lastVideoError = null
     videoEl.pause()
     videoEl.removeAttribute('src')
     videoEl.load()
@@ -477,6 +531,14 @@ function tick(now: number) {
   const dt = Math.min(0.1, (now - (lastFrame || now)) / 1000) * state.speed
   lastFrame = now
   simTime += dt
+
+  if (fpsWindowStart === 0) fpsWindowStart = now
+  fpsCounter += 1
+  if (now - fpsWindowStart >= 1000) {
+    measuredFps = (fpsCounter * 1000) / (now - fpsWindowStart)
+    fpsCounter = 0
+    fpsWindowStart = now
+  }
 
   const parallax = state.parallaxStrength ?? 1
   const mx = 0.5 + (pointer.x - 0.5) * parallax
@@ -522,8 +584,27 @@ function tick(now: number) {
   }
 }
 
+videoEl.addEventListener('loadedmetadata', () => {
+  videoPlaybackState = state.paused ? 'paused' : 'ready'
+  reportHostDiagnostics('ready')
+})
+videoEl.addEventListener('playing', () => {
+  videoPlaybackState = 'playing'
+  lastVideoError = null
+  reportHostDiagnostics('playing')
+})
+videoEl.addEventListener('pause', () => {
+  if (videoEl.hasAttribute('src')) {
+    videoPlaybackState = 'paused'
+    reportHostDiagnostics('paused')
+  }
+})
 videoEl.addEventListener('error', () => {
-  console.error('[vistara-live] video playback error', videoEl.error?.message ?? videoEl.src)
+  const msg = videoEl.error?.message || 'Video decode or asset load failed'
+  videoPlaybackState = 'error'
+  lastVideoError = msg
+  console.error('[vistara-live] video playback error', msg)
+  reportHostDiagnostics('error', msg)
 })
 
 syncLayerVisibility()
@@ -536,16 +617,19 @@ async function attachTauriListeners() {
       import('@tauri-apps/api/core'),
     ])
     convertFileSrcFn = convertFileSrc
+    invokeFn = invoke
     const params = new URLSearchParams(window.location.search)
     const monitorId = params.get('monitor') || 'display-1'
     const initial = await invoke<LiveHostPayload | null>('get_live_host_payload', { monitorId })
     if (initial) {
       state = { ...state, ...initial }
       syncLayerVisibility()
+      reportHostDiagnostics('initialized')
     }
     await listen<LiveHostPayload>('live://update', (event) => {
       state = { ...state, ...event.payload }
       syncLayerVisibility()
+      reportHostDiagnostics('updated')
     })
     await listen<{
       cpuUsagePct: number

@@ -6,6 +6,7 @@ import {
   Monitor,
   Plus,
   Puzzle,
+  RefreshCw,
   Settings as SettingsIcon,
   Trash2,
 } from 'lucide-react'
@@ -35,6 +36,8 @@ export default function SettingsView() {
     effectiveEngineConfig,
     rendererCaps,
     systemMetrics,
+    runtimeDiagnostics,
+    refreshRuntimeDiagnostics,
     pushToast,
   } = useVistara()
   const [engineStatus, setEngineStatus] = useState<EngineStatusDTO | null>(null)
@@ -43,7 +46,8 @@ export default function SettingsView() {
 
   useEffect(() => {
     void getEngineStatus().then(setEngineStatus)
-  }, [])
+    void refreshRuntimeDiagnostics()
+  }, [refreshRuntimeDiagnostics])
 
   const handleBackup = async () => {
     const path = await backupDatabaseIPC()
@@ -448,6 +452,63 @@ export default function SettingsView() {
                 </div>
               )}
             </div>
+
+            {import.meta.env.DEV && (
+              <div className="space-y-2 rounded-2xl border border-line bg-bg/45 p-3.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[12.5px] font-semibold text-fg">
+                    Runtime Diagnostics (Dev)
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <Badge tone="neutral">
+                      WebViews: {runtimeDiagnostics?.webviewProcessCount ?? 0}
+                    </Badge>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => void refreshRuntimeDiagnostics()}
+                    >
+                      <RefreshCw className="size-3" />
+                      Refresh
+                    </Button>
+                  </div>
+                </div>
+                {runtimeDiagnostics?.lastLifecycleError && (
+                  <p className="font-mono text-[11px] text-hot">
+                    Lifecycle error: {runtimeDiagnostics.lastLifecycleError}
+                  </p>
+                )}
+                {!runtimeDiagnostics || runtimeDiagnostics.hosts.length === 0 ? (
+                  <p className="font-mono text-[11px] text-fg-3">
+                    No active live hosts reported yet.
+                  </p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {runtimeDiagnostics.hosts.map((h) => (
+                      <div
+                        key={h.monitorId}
+                        className="rounded-xl border border-line bg-surface/60 p-2.5 font-mono text-[10.5px] text-fg-2"
+                      >
+                        <div className="flex items-center justify-between text-fg">
+                          <span>
+                            {h.monitorId} · {h.wallpaperId}
+                          </span>
+                          <Badge tone={h.attached && !h.lastError ? 'ok' : 'warn'}>
+                            {h.applyStatus} · {h.attached ? 'attached' : 'detached'}
+                          </Badge>
+                        </div>
+                        <p className="mt-1 text-fg-3">
+                          HWND: {h.hwnd ?? 'n/a'} · Req {h.requestedWidth}×{h.requestedHeight} @{' '}
+                          {h.requestedFps} FPS → Actual {h.actualWidth}×{h.actualHeight} @{' '}
+                          {h.actualFps} FPS · {h.renderer} ({h.videoState})
+                        </p>
+                        {h.lastError && <p className="mt-0.5 text-hot">Error: {h.lastError}</p>}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </Panel>
       </div>

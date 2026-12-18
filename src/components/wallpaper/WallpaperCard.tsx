@@ -17,6 +17,7 @@ export default function WallpaperCard({ wallpaper }: WallpaperCardProps) {
     openWallpaperModal,
     downloadAndApply,
     removeImportedWallpaper,
+    applyingWallpaperId,
     isCached,
     getActiveDownload,
     monitors,
@@ -27,6 +28,7 @@ export default function WallpaperCard({ wallpaper }: WallpaperCardProps) {
   const [hovered, setHovered] = useState(false)
   const isLocalImport = isLocalWallpaper(wallpaper)
   const isFav = favorites.includes(wallpaper.id)
+  const isApplying = applyingWallpaperId === wallpaper.id
   const activeDl = getActiveDownload(wallpaper.id)
   const cachedDefault = isCached(
     wallpaper.id,
@@ -153,7 +155,7 @@ export default function WallpaperCard({ wallpaper }: WallpaperCardProps) {
 
         <button
           type="button"
-          disabled={Boolean(wallpaper.fileMissing)}
+          disabled={Boolean(wallpaper.fileMissing) || isApplying}
           onClick={handleQuickApply}
           className={cn(
             'inline-flex h-7.5 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] font-semibold transition-all duration-200 disabled:cursor-not-allowed disabled:opacity-50',
@@ -173,6 +175,11 @@ export default function WallpaperCard({ wallpaper }: WallpaperCardProps) {
         >
           {wallpaper.fileMissing ? (
             <>Missing</>
+          ) : isApplying ? (
+            <>
+              <Loader2 className="size-3 animate-spin" />
+              Applying
+            </>
           ) : isLocalImport || cachedDefault ? (
             <>
               <Play className="size-3" />

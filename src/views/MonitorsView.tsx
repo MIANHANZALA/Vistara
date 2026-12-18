@@ -19,6 +19,8 @@ export default function MonitorsView() {
     updateMonitor,
     downloadAndApply,
     applyLocalWallpaper,
+    removeWallpaper,
+    applyingWallpaperId,
     catalogItems,
     settings,
     updateSettings,
@@ -96,6 +98,10 @@ export default function MonitorsView() {
               <Sparkles className="size-3.5" />
               Identify
             </Button>
+
+            <Button variant="secondary" size="sm" onClick={() => void removeWallpaper('all')}>
+              Remove All
+            </Button>
           </div>
         </div>
 
@@ -129,16 +135,11 @@ export default function MonitorsView() {
                     )}
                   >
                     {wp && (
-                      <img
-                        src={wp.imageUrl}
-                        alt={wp.title}
-                        className={cn(
-                          'size-full object-cover',
-                          wp.kind === 'live' &&
-                            !m.paused &&
-                            !globalPlaybackPaused &&
-                            'live-ambient-motion'
-                        )}
+                      <WallpaperMedia
+                        wallpaper={wp}
+                        mode="thumb"
+                        fitMode={m.fitMode}
+                        globalPlaybackPaused={m.paused || globalPlaybackPaused}
                       />
                     )}
                     <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-black/30" />
@@ -184,6 +185,13 @@ export default function MonitorsView() {
             title={selectedMonitor.name}
             action={
               <div className="flex items-center gap-2">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => void removeWallpaper(selectedMonitor.id)}
+                >
+                  Remove Wallpaper
+                </Button>
                 <Button
                   variant="secondary"
                   size="sm"
@@ -291,6 +299,26 @@ export default function MonitorsView() {
                   sizesMb={activeWp.sizesMb}
                   isLive={activeWp.kind === 'live'}
                 />
+                {selectedMonitor.activeQuality === 'custom' && selectedMonitor.customSpec && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={applyingWallpaperId === activeWp.id}
+                    onClick={() => {
+                      const spec = selectedMonitor.customSpec ?? settings.customQualitySpec
+                      if (isLocalWallpaper(activeWp)) {
+                        applyLocalWallpaper(activeWp, 'custom', spec, selectedMonitor.id, {
+                          fitMode: selectedMonitor.fitMode,
+                        })
+                      } else {
+                        downloadAndApply(activeWp, 'custom', spec, selectedMonitor.id)
+                      }
+                    }}
+                  >
+                    Apply {selectedMonitor.customSpec.width}×{selectedMonitor.customSpec.height} @{' '}
+                    {selectedMonitor.customSpec.fps} FPS
+                  </Button>
+                )}
               </div>
 
               <div className="flex items-center justify-between gap-3 rounded-2xl border border-line bg-bg/45 px-4 py-3">

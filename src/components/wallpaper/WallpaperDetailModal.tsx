@@ -46,6 +46,8 @@ export default function WallpaperDetailModal() {
     getActiveDownload,
     downloadAndApply,
     applyLocalWallpaper,
+    removeWallpaper,
+    applyingWallpaperId,
     applyCachedWallpaper,
     getCustomization,
     saveCustomization,
@@ -91,6 +93,8 @@ export default function WallpaperDetailModal() {
   const isFav = favorites.includes(wp.id)
   const cached = isCached(wp.id, quality, customSpec)
   const activeDl = getActiveDownload(wp.id)
+  const isApplying = applyingWallpaperId === wp.id
+  const isAppliedOnAnyMonitor = monitors.some((m) => m.activeWallpaperId === wp.id)
   const estimatedMb =
     quality === 'custom'
       ? estimateCustomSizeMb(customSpec, wp.sizesMb['4k'], wp.kind === 'live')
@@ -617,33 +621,50 @@ export default function WallpaperDetailModal() {
                 </div>
               </div>
             ) : (
-              <Button
-                variant="primary"
-                size="lg"
-                magnetic
-                disabled={Boolean(wp.fileMissing)}
-                onClick={handlePrimaryAction}
-                className="w-full"
-              >
-                {wp.fileMissing ? (
-                  <>Local File Missing</>
-                ) : isLocal ? (
-                  <>
-                    <Play className="size-4" />
-                    Apply to Desktop
-                  </>
-                ) : cached ? (
-                  <>
-                    <Play className="size-4" />
-                    Apply {formatQualityLabel(quality, customSpec)} Now
-                  </>
-                ) : (
-                  <>
-                    <Download className="size-4" />
-                    Download & Apply ({estimatedMb} MB)
-                  </>
+              <div className="flex flex-col gap-2">
+                <Button
+                  variant="primary"
+                  size="lg"
+                  magnetic
+                  disabled={Boolean(wp.fileMissing) || isApplying}
+                  onClick={handlePrimaryAction}
+                  className="w-full"
+                >
+                  {wp.fileMissing ? (
+                    <>Local File Missing</>
+                  ) : isApplying ? (
+                    <>
+                      <Loader2 className="size-4 animate-spin" />
+                      Applying...
+                    </>
+                  ) : isLocal ? (
+                    <>
+                      <Play className="size-4" />
+                      Apply to Desktop
+                    </>
+                  ) : cached ? (
+                    <>
+                      <Play className="size-4" />
+                      Apply {formatQualityLabel(quality, customSpec)} Now
+                    </>
+                  ) : (
+                    <>
+                      <Download className="size-4" />
+                      Download & Apply ({estimatedMb} MB)
+                    </>
+                  )}
+                </Button>
+                {isAppliedOnAnyMonitor && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void removeWallpaper(monitorTarget)}
+                    className="w-full"
+                  >
+                    Remove from Desktop
+                  </Button>
                 )}
-              </Button>
+              </div>
             )}
           </div>
         </div>
