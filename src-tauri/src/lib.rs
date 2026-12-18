@@ -24,6 +24,8 @@ use db::Database;
 use downloads::DownloadManager;
 use engine::WallpaperEngine;
 
+struct SystemEventsState(Mutex<Option<platform::SystemEventListenerHandle>>);
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let root = app_data_root();
@@ -58,6 +60,8 @@ pub fn run() {
     tauri::Builder::default()
         .manage(state)
         .setup(move |app| {
+            let (mut event_rx, event_handle) = platform::spawn_system_event_listener()?;
+            app.manage(SystemEventsState(Mutex::new(Some(event_handle))));
             if start_minimized {
                 if let Some(main) = app.get_webview_window("main") {
                     let _ = main.hide();
@@ -99,6 +103,7 @@ pub fn run() {
                         "quit" => {
                             let st = app.state::<AppState>();
                             st.engine.teardown_all_live_hosts(app);
+                            if let Some(events) = app.try_state::<SystemEventsState>() { if let Ok(mut slot) = events.0.lock() { if let Some(handle) = slot.as_mut() { handle.shutdown(); } } }
                             app.exit(0);
                         }
                         _ => {}
@@ -108,6 +113,43 @@ pub fn run() {
 
             // Background watchdog: auto-pause on fullscreen/battery & emit live telemetry
             let app_handle = app.handle().clone();
+            let event_app = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                while let Some(event) = event_rx.recv().await {
+                    let st = event_app.state::<AppState>();
+                    let cfg = st.config.lock().map(|c| c.clone()).unwrap_or_else(|_| config::AppConfig::default_with_dirs(&std::env::temp_dir()));
+                    let action = st.engine.apply_system_event(event, &cfg);
+                    if action.pause_changed {
+                        st.engine.broadcast_pause(&event_app, action.paused);
+                        let _ = event_app.emit("engine://pause-changed", action.paused);
+                    }
+                    if action.reconcile {
+                        let mut deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(300);
+                        loop {
+                            tokio::select! {
+                                _ = tokio::time::sleep_until(deadline) => break,
+                                next = event_rx.recv() => {
+                                    let Some(next) = next else { break; };
+                                    let st = event_app.state::<AppState>();
+                                    let cfg = st.config.lock().map(|c| c.clone()).unwrap_or_else(|_| config::AppConfig::default_with_dirs(&std::env::temp_dir()));
+                                    let next_action = st.engine.apply_system_event(next, &cfg);
+                                    if next_action.pause_changed {
+                                        st.engine.broadcast_pause(&event_app, next_action.paused);
+                                        let _ = event_app.emit("engine://pause-changed", next_action.paused);
+                                    }
+                                    if next_action.reconcile { deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(300); }
+                                }
+                            }
+                        }
+                        let st = event_app.state::<AppState>();
+                        if !st.engine.reconcile_monitors_and_workerw(&event_app, &st.db) {
+                            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                            let st = event_app.state::<AppState>();
+                            let _ = st.engine.reconcile_monitors_and_workerw(&event_app, &st.db);
+                        }
+                    }
+                }
+            });
             tauri::async_runtime::spawn(async move {
                 let mut ticker = tokio::time::interval(std::time::Duration::from_secs(3));
                 let mut last_rotation: Option<std::time::Instant> = None;
@@ -193,15 +235,14 @@ pub fn run() {
                         };
                         let m = guard.sample_metrics();
                         let prev = guard.auto_pause_reason.clone();
-                        let next = if platform::is_session_locked() {
-                            Some("Workstation locked".to_string())
-                        } else if cfg.pause_on_fullscreen && m.fullscreen_detected {
-                            Some("Fullscreen app / game active".to_string())
-                        } else if cfg.pause_on_battery && m.battery_saver_detected {
-                            Some("Battery saver enabled".to_string())
-                        } else {
-                            None
-                        };
+                        let next = engine::resolve_auto_pause_reason(
+                            guard.session_locked || platform::is_session_locked(),
+                            guard.power_suspended,
+                            cfg.pause_on_fullscreen,
+                            m.fullscreen_detected,
+                            cfg.pause_on_battery,
+                            m.battery_saver_detected,
+                        );
                         guard.auto_pause_reason = next.clone();
                         (m, prev, next, guard.manual_paused)
                     };
@@ -210,8 +251,7 @@ pub fn run() {
                         st.engine.broadcast_pause(&app_handle, next_auto.is_some());
                     }
 
-                    st.engine
-                        .reconcile_monitors_and_workerw(&app_handle, &st.db);
+                    let _ = st.engine.reconcile_monitors_and_workerw(&app_handle, &st.db);
 
                     let _ = app_handle.emit("system://metrics", &metrics);
                 }
@@ -234,6 +274,7 @@ pub fn run() {
                         let _ = window.hide();
                     } else {
                         app.state::<AppState>().engine.teardown_all_live_hosts(app);
+                        if let Some(events) = app.try_state::<SystemEventsState>() { if let Ok(mut slot) = events.0.lock() { if let Some(handle) = slot.as_mut() { handle.shutdown(); } } }
                     }
                 }
             }

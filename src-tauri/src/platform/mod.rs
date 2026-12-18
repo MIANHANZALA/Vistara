@@ -1,5 +1,58 @@
 #[cfg(windows)]
 pub mod windows;
+#[cfg(windows)]
+pub mod windows_events;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemEvent {
+    DisplayChanged,
+    ExplorerRestarted,
+    SessionLocked,
+    SessionUnlocked,
+    PowerSuspended,
+    PowerResumed,
+    PowerStatusChanged,
+}
+
+pub struct SystemEventListenerHandle {
+    #[cfg(windows)]
+    inner: Option<windows_events::WindowsEventListener>,
+}
+
+impl SystemEventListenerHandle {
+    pub fn shutdown(&mut self) {
+        #[cfg(windows)]
+        if let Some(mut listener) = self.inner.take() {
+            listener.shutdown();
+        }
+    }
+}
+impl Drop for SystemEventListenerHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+pub fn spawn_system_event_listener() -> VistaraResult<(
+    tokio::sync::mpsc::UnboundedReceiver<SystemEvent>,
+    SystemEventListenerHandle,
+)> {
+    #[cfg(windows)]
+    {
+        let (rx, listener) = windows_events::spawn()?;
+        Ok((
+            rx,
+            SystemEventListenerHandle {
+                inner: Some(listener),
+            },
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        Ok((rx, SystemEventListenerHandle {}))
+    }
+}
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;

@@ -9,7 +9,7 @@ use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use crate::config::{AppConfig, CustomQualitySpec, QualityTier};
 use crate::db::{Database, MonitorConfigRecord, WallpaperCustomization};
 use crate::error::VistaraResult;
-use crate::platform::{self, DetectedMonitor, FitMode};
+use crate::platform::{self, DetectedMonitor, FitMode, SystemEvent};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -119,6 +119,8 @@ pub struct EngineInner {
     pub workerw_hwnd: Option<isize>,
     pub manual_paused: bool,
     pub auto_pause_reason: Option<String>,
+    pub session_locked: bool,
+    pub power_suspended: bool,
     pub sys: System,
     pub networks: Networks,
     pub network_baseline: (u64, u64, std::time::Instant),
@@ -166,6 +168,8 @@ impl EngineInner {
             workerw_hwnd: platform::get_current_workerw(),
             manual_paused: false,
             auto_pause_reason: None,
+            session_locked: false,
+            power_suspended: false,
             sys,
             networks,
             network_baseline: (0, 0, std::time::Instant::now()),
@@ -309,7 +313,69 @@ fn effective_pause(
     manual_paused || auto_pause_reason.is_some() || monitor_paused
 }
 
+pub fn resolve_auto_pause_reason(
+    session_locked: bool,
+    power_suspended: bool,
+    pause_on_fullscreen: bool,
+    fullscreen_detected: bool,
+    pause_on_battery: bool,
+    battery_saver_detected: bool,
+) -> Option<String> {
+    if session_locked {
+        Some("Workstation locked".into())
+    } else if power_suspended {
+        Some("System suspended".into())
+    } else if pause_on_fullscreen && fullscreen_detected {
+        Some("Fullscreen app / game active".into())
+    } else if pause_on_battery && battery_saver_detected {
+        Some("Battery saver enabled".into())
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemEventAction {
+    pub pause_changed: bool,
+    pub paused: bool,
+    pub reconcile: bool,
+}
+
 impl WallpaperEngine {
+    pub fn apply_system_event(&self, event: SystemEvent, cfg: &AppConfig) -> SystemEventAction {
+        let mut guard = self.inner.lock().expect("engine mutex poisoned");
+        let before = guard.manual_paused || guard.auto_pause_reason.is_some();
+        match event {
+            SystemEvent::SessionLocked => guard.session_locked = true,
+            SystemEvent::SessionUnlocked => guard.session_locked = false,
+            SystemEvent::PowerSuspended => guard.power_suspended = true,
+            SystemEvent::PowerResumed => guard.power_suspended = false,
+            SystemEvent::PowerStatusChanged => {}
+            SystemEvent::DisplayChanged | SystemEvent::ExplorerRestarted => {}
+        }
+        let fullscreen = platform::is_fullscreen_or_game_active();
+        let battery_saver = platform::is_battery_saver_active();
+        guard.auto_pause_reason = resolve_auto_pause_reason(
+            guard.session_locked,
+            guard.power_suspended,
+            cfg.pause_on_fullscreen,
+            fullscreen,
+            cfg.pause_on_battery,
+            battery_saver,
+        );
+        let after = guard.manual_paused || guard.auto_pause_reason.is_some();
+        SystemEventAction {
+            pause_changed: before != after,
+            paused: after,
+            reconcile: matches!(
+                event,
+                SystemEvent::DisplayChanged
+                    | SystemEvent::ExplorerRestarted
+                    | SystemEvent::PowerResumed
+            ),
+        }
+    }
+
     pub fn new(db: &Database) -> Self {
         Self {
             inner: Mutex::new(EngineInner::new(db)),
@@ -675,10 +741,10 @@ impl WallpaperEngine {
         }
     }
 
-    pub fn reconcile_monitors_and_workerw(&self, app: &AppHandle, db: &Database) {
+    pub fn reconcile_monitors_and_workerw(&self, app: &AppHandle, db: &Database) -> bool {
         let fresh = platform::detect_monitors();
         let workerw = platform::get_current_workerw();
-        let (stale, active, changed, restart) = {
+        let (stale, active, changed, restart, retry_needed) = {
             let mut guard = self.inner.lock().expect("engine mutex poisoned");
             let old = guard.detected.clone();
             let changed = old.len() != fresh.len()
@@ -726,7 +792,8 @@ impl WallpaperEngine {
                         .map(|p| (m.clone(), p))
                 })
                 .collect::<Vec<_>>();
-            (stale, active, changed, restart)
+            let retry_needed = workerw.is_none() && !active.is_empty();
+            (stale, active, changed, restart, retry_needed)
         };
         for id in stale {
             self.teardown_live_host(app, &id);
@@ -789,17 +856,76 @@ impl WallpaperEngine {
                     .monitor_views(),
             );
         }
+        !retry_needed
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::effective_pause;
+    use super::{effective_pause, resolve_auto_pause_reason, WallpaperEngine};
+    use crate::{config::AppConfig, db::Database, platform::SystemEvent};
     #[test]
     fn effective_pause_combines_all_sources() {
         assert!(!effective_pause(false, None, false));
         assert!(effective_pause(true, None, false));
         assert!(effective_pause(false, Some("fullscreen"), false));
         assert!(effective_pause(false, None, true));
+    }
+
+    #[test]
+    fn auto_pause_reason_prioritizes_system_states_and_respects_options() {
+        assert_eq!(
+            resolve_auto_pause_reason(true, true, true, true, true, true).as_deref(),
+            Some("Workstation locked")
+        );
+        assert_eq!(
+            resolve_auto_pause_reason(false, true, true, true, true, true).as_deref(),
+            Some("System suspended")
+        );
+        assert_eq!(
+            resolve_auto_pause_reason(false, false, true, true, true, true).as_deref(),
+            Some("Fullscreen app / game active")
+        );
+        assert_eq!(
+            resolve_auto_pause_reason(false, false, false, true, true, true).as_deref(),
+            Some("Battery saver enabled")
+        );
+        assert_eq!(
+            resolve_auto_pause_reason(false, false, false, true, false, true),
+            None
+        );
+    }
+
+    #[test]
+    fn system_events_update_lock_suspend_and_reconcile_flags() {
+        let db = Database::open_in_memory().unwrap();
+        let engine = WallpaperEngine::new(&db);
+        let mut cfg = AppConfig::default_with_dirs(&std::env::temp_dir());
+        cfg.pause_on_fullscreen = false;
+        cfg.pause_on_battery = false;
+        let locked = engine.apply_system_event(SystemEvent::SessionLocked, &cfg);
+        assert!(locked.pause_changed && locked.paused);
+        assert!(engine.inner.lock().unwrap().session_locked);
+        let unlocked = engine.apply_system_event(SystemEvent::SessionUnlocked, &cfg);
+        assert!(unlocked.pause_changed && !unlocked.paused);
+        engine.apply_system_event(SystemEvent::PowerSuspended, &cfg);
+        assert!(engine.inner.lock().unwrap().power_suspended);
+        engine.apply_system_event(SystemEvent::PowerResumed, &cfg);
+        assert!(!engine.inner.lock().unwrap().power_suspended);
+        assert!(
+            engine
+                .apply_system_event(SystemEvent::DisplayChanged, &cfg)
+                .reconcile
+        );
+        assert!(
+            engine
+                .apply_system_event(SystemEvent::ExplorerRestarted, &cfg)
+                .reconcile
+        );
+        assert!(
+            !engine
+                .apply_system_event(SystemEvent::PowerStatusChanged, &cfg)
+                .reconcile
+        );
     }
 }
