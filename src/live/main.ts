@@ -28,6 +28,8 @@ interface LiveHostPayload {
   netTxKbps?: number
   renderScale?: number
   fitMode?: 'fill' | 'fit' | 'stretch' | 'center' | 'span'
+  targetWidth?: number | null
+  targetHeight?: number | null
 }
 
 const stageEl = document.getElementById('stage') as HTMLDivElement
@@ -120,22 +122,26 @@ window.addEventListener(
   { passive: true }
 )
 
-// ---------- WebGL2 Fragment Shader Renderer ----------
-const gl = glCanvas.getContext('webgl2', {
-  antialias: false,
-  alpha: false,
-  depth: false,
-  stencil: false,
-  preserveDrawingBuffer: false,
-  powerPreference: 'low-power',
-})
+// ---------- WebGL2 Fragment Shader Renderer (Lazy-initialized) ----------
+let gl: WebGL2RenderingContext | null = null
+let glInitialized = false
 let glProgram: WebGLProgram | null = null
 let uTime: WebGLUniformLocation | null = null
 let uRes: WebGLUniformLocation | null = null
 let uMouse: WebGLUniformLocation | null = null
 let uMode: WebGLUniformLocation | null = null
 
-function initWebGL() {
+function ensureWebGL() {
+  if (glInitialized) return
+  glInitialized = true
+  gl = glCanvas.getContext('webgl2', {
+    antialias: false,
+    alpha: false,
+    depth: false,
+    stencil: false,
+    preserveDrawingBuffer: false,
+    powerPreference: 'low-power',
+  })
   if (!gl) return
   const vsSrc = `#version 300 es
   in vec2 a_pos;
@@ -202,9 +208,9 @@ function initWebGL() {
   }`
 
   const compile = (type: number, src: string) => {
-    const s = gl.createShader(type)!
-    gl.shaderSource(s, src)
-    gl.compileShader(s)
+    const s = gl!.createShader(type)!
+    gl!.shaderSource(s, src)
+    gl!.compileShader(s)
     return s
   }
 
@@ -230,8 +236,6 @@ function initWebGL() {
   uMouse = gl.getUniformLocation(glProgram, 'u_mouse')
   uMode = gl.getUniformLocation(glProgram, 'u_mode')
 }
-
-initWebGL()
 
 // ---------- Particle / Audio-Reactive 2D Canvas ----------
 const ctx = fxCanvas.getContext('2d')
@@ -264,11 +268,19 @@ function resizeAll() {
   const vh = Math.max(240, window.innerHeight)
 
   if (isGlActive()) {
-    // Cap procedural FBM shader buffer to <=1920x1080 scaled by profile; GPU bilinear upscaling keeps gradients smooth
-    const maxW = Math.round(1920 * scale)
-    const ratio = Math.min(1, maxW / vw)
-    const gw = Math.max(320, Math.round(vw * ratio * scale))
-    const gh = Math.max(200, Math.round(vh * ratio * scale))
+    ensureWebGL()
+    // Cap procedural FBM shader buffer: respect explicit Custom targetWidth/Height or profile-scaled cap (640/960/1280)
+    const profileCap = scale <= 0.65 ? 640 : scale <= 0.85 ? 960 : 1280
+    const targetW =
+      state.targetWidth && state.targetWidth > 0
+        ? Math.min(vw, Math.max(320, Math.round(state.targetWidth * scale)))
+        : Math.min(vw, profileCap)
+    const ratio = targetW / vw
+    const gw = Math.max(320, Math.round(targetW))
+    const gh =
+      state.targetHeight && state.targetHeight > 0
+        ? Math.min(vh, Math.max(200, Math.round(state.targetHeight * scale)))
+        : Math.max(200, Math.round(vh * ratio))
     if (glCanvas.width !== gw || glCanvas.height !== gh) {
       glCanvas.width = gw
       glCanvas.height = gh
@@ -324,6 +336,7 @@ function applyVisualFilters() {
 }
 
 let rafId: number | null = null
+let timerId: number | null = null
 let lastFrame = 0
 let simTime = 0
 
@@ -339,10 +352,28 @@ function stopLoop() {
     cancelAnimationFrame(rafId)
     rafId = null
   }
+  if (timerId !== null) {
+    window.clearTimeout(timerId)
+    timerId = null
+  }
+}
+
+function scheduleNextFrame() {
+  if (!needsAnimationLoop()) return
+  const fps = Math.max(15, state.fps)
+  if (fps <= 30) {
+    const interval = Math.round(1000 / fps)
+    timerId = window.setTimeout(() => {
+      timerId = null
+      rafId = requestAnimationFrame(tick)
+    }, interval)
+  } else {
+    rafId = requestAnimationFrame(tick)
+  }
 }
 
 function startLoop() {
-  if (rafId === null && needsAnimationLoop()) {
+  if (rafId === null && timerId === null && needsAnimationLoop()) {
     lastFrame = 0
     rafId = requestAnimationFrame(tick)
   }
@@ -417,6 +448,7 @@ function syncLayerVisibility() {
   hudNet.textContent = `${(state.netRxKbps ?? 0).toFixed(0)} ↓ / ${(state.netTxKbps ?? 0).toFixed(0)} ↑ KB/s`
 
   if (needsAnimationLoop()) {
+    stopLoop()
     startLoop()
   } else {
     stopLoop()
@@ -438,10 +470,10 @@ function tick(now: number) {
     lastFrame = 0
     return
   }
-  rafId = requestAnimationFrame(tick)
+  scheduleNextFrame()
 
   const minDelta = 1000 / Math.max(15, state.fps)
-  if (lastFrame > 0 && now - lastFrame < minDelta) return
+  if (state.fps > 30 && lastFrame > 0 && now - lastFrame < minDelta) return
   const dt = Math.min(0.1, (now - (lastFrame || now)) / 1000) * state.speed
   lastFrame = now
   simTime += dt

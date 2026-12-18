@@ -78,7 +78,7 @@ pub struct SystemMetrics {
     pub on_battery: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveHostPayload {
     pub monitor_id: String,
@@ -89,6 +89,10 @@ pub struct LiveHostPayload {
     pub media_url: Option<String>,
     pub paused: bool,
     pub fps: u32,
+    #[serde(default)]
+    pub target_width: Option<u32>,
+    #[serde(default)]
+    pub target_height: Option<u32>,
     pub render_scale: f32,
     pub volume: f32,
     pub muted: bool,
@@ -315,6 +319,33 @@ fn effective_pause(
     manual_paused || auto_pause_reason.is_some() || monitor_paused
 }
 
+fn custom_live_settings(
+    quality: QualityTier,
+    spec: Option<&CustomQualitySpec>,
+    effective: &crate::config::EffectiveEngineConfig,
+    fallback_fps: u32,
+) -> (u32, Option<u32>, Option<u32>) {
+    let Some(spec) = spec.filter(|_| quality == QualityTier::Custom) else {
+        return (fallback_fps.min(effective.effective_fps), None, None);
+    };
+    let requested_fps = spec.fps.clamp(15, 144);
+    let fps = if effective.profile == crate::config::PerformanceProfile::Custom {
+        requested_fps
+    } else {
+        requested_fps.min(effective.effective_fps)
+    };
+    (
+        fps,
+        Some(spec.width.clamp(640, 7680)),
+        Some(spec.height.clamp(360, 4320)),
+    )
+}
+
+fn drain_live_host_state(inner: &mut EngineInner) -> Vec<(String, isize)> {
+    inner.live_payloads.clear();
+    inner.attached_hwnds.drain().collect()
+}
+
 pub fn resolve_auto_pause_reason(
     session_locked: bool,
     power_suspended: bool,
@@ -482,16 +513,13 @@ impl WallpaperEngine {
                     .shader_preset
                     .clone()
                     .unwrap_or_else(|| "obsidian-aurora".into());
-                let fps = req
-                    .custom_spec
-                    .as_ref()
-                    .map(|s| s.fps)
-                    .unwrap_or(cfg.fps_cap)
-                    .min(
-                        cfg.effective_config(platform::detect_gpu_adapter_name(), false)
-                            .effective_fps,
-                    );
                 let effective = cfg.effective_config(platform::detect_gpu_adapter_name(), false);
+                let (fps, target_width, target_height) = custom_live_settings(
+                    req.quality,
+                    req.custom_spec.as_ref(),
+                    &effective,
+                    cfg.fps_cap,
+                );
 
                 for m in &targets {
                     let payload = LiveHostPayload {
@@ -510,6 +538,8 @@ impl WallpaperEngine {
                             )
                         },
                         fps,
+                        target_width,
+                        target_height,
                         render_scale: effective.render_scale,
                         volume: req.volume.unwrap_or(cfg.volume),
                         muted: req.muted.unwrap_or(cfg.muted),
@@ -784,17 +814,41 @@ impl WallpaperEngine {
             platform::detach_live_hwnd(hwnd);
         }
         if let Some(win) = app.get_webview_window(&label) {
-            let _ = win.close();
+            if win.destroy().is_err() {
+                let _ = win.close();
+            }
+        }
+        if let Some(hwnd) = hwnd_opt {
+            platform::destroy_live_hwnd(hwnd);
         }
     }
 
     pub fn teardown_all_live_hosts(&self, app: &AppHandle) {
-        let ids: Vec<String> = {
-            let guard = self.inner.lock().expect("engine mutex poisoned");
-            guard.attached_hwnds.keys().cloned().collect()
+        let _host_op = self
+            .host_op_lock
+            .lock()
+            .expect("host operation mutex poisoned");
+        let (hwnds, ids) = {
+            let mut guard = self.inner.lock().expect("engine mutex poisoned");
+            let state = drain_live_host_state(&mut guard);
+            let ids = state.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+            (
+                state.into_iter().map(|(_, hwnd)| hwnd).collect::<Vec<_>>(),
+                ids,
+            )
         };
+        for &hwnd in &hwnds {
+            platform::detach_live_hwnd(hwnd);
+        }
         for id in ids {
-            self.teardown_live_host(app, &id);
+            if let Some(win) = app.get_webview_window(&format!("vistara-live-{id}")) {
+                if win.destroy().is_err() {
+                    let _ = win.close();
+                }
+            }
+        }
+        for hwnd in hwnds {
+            platform::destroy_live_hwnd(hwnd);
         }
     }
 
@@ -1029,9 +1083,14 @@ pub fn should_sample_metrics(main_window_visible: bool, has_live_telemetry_consu
 #[cfg(test)]
 mod tests {
     use super::{
-        effective_pause, resolve_auto_pause_reason, should_sample_metrics, WallpaperEngine,
+        custom_live_settings, drain_live_host_state, effective_pause, resolve_auto_pause_reason,
+        should_sample_metrics, WallpaperEngine,
     };
-    use crate::{config::AppConfig, db::Database, platform::SystemEvent};
+    use crate::{
+        config::{AppConfig, CustomQualitySpec, PerformanceProfile, QualityTier},
+        db::Database,
+        platform::SystemEvent,
+    };
 
     #[test]
     fn metrics_sampling_requires_visible_window_or_live_consumer() {
@@ -1060,6 +1119,8 @@ mod tests {
                     media_url: None,
                     paused: false,
                     fps: 30,
+                    target_width: None,
+                    target_height: None,
                     render_scale: 1.0,
                     volume: 0.0,
                     muted: true,
@@ -1088,6 +1149,82 @@ mod tests {
         assert!(engine.has_live_telemetry_consumer());
         engine.inner.lock().unwrap().manual_paused = true;
         assert!(!engine.has_live_telemetry_consumer());
+    }
+
+    #[test]
+    fn custom_quality_spec_is_clamped_and_respects_profile_fps_cap() {
+        let db = Database::open_in_memory().unwrap();
+        let mut cfg = AppConfig::default_with_dirs(std::path::Path::new("cache"));
+        cfg.performance_profile = PerformanceProfile::Balanced;
+        cfg.fps_cap = 60;
+        let effective = cfg.effective_config("GPU".into(), false);
+        let spec = CustomQualitySpec {
+            width: 9000,
+            height: 100,
+            fps: 120,
+        };
+        assert_eq!(
+            custom_live_settings(QualityTier::Custom, Some(&spec), &effective, 60),
+            (60, Some(7680), Some(360))
+        );
+
+        cfg.performance_profile = PerformanceProfile::Custom;
+        let custom_effective = cfg.effective_config("GPU".into(), false);
+        assert_eq!(
+            custom_live_settings(QualityTier::Custom, Some(&spec), &custom_effective, 60),
+            (120, Some(7680), Some(360))
+        );
+        let _engine = WallpaperEngine::new(&db);
+    }
+
+    #[test]
+    fn teardown_state_cleanup_clears_payloads_and_hwnds() {
+        let db = Database::open_in_memory().unwrap();
+        let engine = WallpaperEngine::new(&db);
+        {
+            let mut inner = engine.inner.lock().unwrap();
+            inner.attached_hwnds.insert("monitor-a".into(), 101);
+            inner.live_payloads.insert(
+                "monitor-a".into(),
+                super::LiveHostPayload {
+                    monitor_id: "monitor-a".into(),
+                    wallpaper_id: "wallpaper".into(),
+                    renderer: "shader".into(),
+                    fit_mode: "fill".into(),
+                    preset: String::new(),
+                    media_url: None,
+                    paused: false,
+                    fps: 30,
+                    target_width: None,
+                    target_height: None,
+                    render_scale: 1.0,
+                    volume: 0.0,
+                    muted: true,
+                    speed: 1.0,
+                    mouse_interactive: false,
+                    cpu_usage_pct: 0.0,
+                    memory_used_mb: 0,
+                    memory_total_mb: 0,
+                    blur_px: 0.0,
+                    brightness: 1.0,
+                    contrast: 1.0,
+                    saturation: 1.0,
+                    hue_deg: 0,
+                    parallax_strength: 0.0,
+                    particle_count: 0,
+                    overlay_text: String::new(),
+                    overlay_opacity: 0.0,
+                    transition: "fade".into(),
+                    transition_ms: 0,
+                    net_rx_kbps: 0.0,
+                    net_tx_kbps: 0.0,
+                },
+            );
+            let drained = drain_live_host_state(&mut inner);
+            assert_eq!(drained, vec![("monitor-a".into(), 101)]);
+            assert!(inner.attached_hwnds.is_empty());
+            assert!(inner.live_payloads.is_empty());
+        }
     }
     #[test]
     fn effective_pause_combines_all_sources() {

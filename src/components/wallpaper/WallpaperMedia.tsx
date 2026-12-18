@@ -57,7 +57,16 @@ export default function WallpaperMedia({
       : wallpaper.thumbnailUrl || wallpaper.imageUrl
 
   const [loadFailed, setLoadFailed] = useState(false)
+  const [docHidden, setDocHidden] = useState(() =>
+    typeof document !== 'undefined' ? document.hidden : false
+  )
   const videoRef = useRef<HTMLVideoElement | null>(null)
+
+  useEffect(() => {
+    const onVis = () => setDocHidden(document.hidden)
+    document.addEventListener('visibilitychange', onVis)
+    return () => document.removeEventListener('visibilitychange', onVis)
+  }, [])
 
   useEffect(() => {
     setLoadFailed(false)
@@ -67,6 +76,11 @@ export default function WallpaperMedia({
     if (!isLocalVideo) return
     const el = videoRef.current
     if (!el) return
+
+    if (docHidden) {
+      el.pause()
+      return
+    }
 
     if (mode === 'detail') {
       el.muted = muted
@@ -86,7 +100,7 @@ export default function WallpaperMedia({
     } else {
       el.pause()
     }
-  }, [isLocalVideo, mode, hovered, globalPlaybackPaused, muted, volume, speed, mediaSrc])
+  }, [isLocalVideo, mode, hovered, globalPlaybackPaused, docHidden, muted, volume, speed, mediaSrc])
 
   if (wallpaper.fileMissing || loadFailed || !mediaSrc) {
     const isMissing = Boolean(wallpaper.fileMissing)

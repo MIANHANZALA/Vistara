@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { WALLPAPERS } from '../../data/catalog'
 import { filterWallpapers } from '../filterWallpapers'
-import { estimateCustomSizeMb } from '../../components/ui/QualitySelector'
+import { CUSTOM_LIMITS, estimateCustomSizeMb, parseClampedDimension } from '../../components/ui/QualitySelector'
 import { defaultCustomization, formatQualityLabel, makeCacheKey } from '../../state/VistaraContext'
 import { computeDropdownPosition } from '../../components/ui/Select'
 import { isLocalWallpaper } from '../../components/wallpaper/WallpaperMedia'
@@ -94,5 +94,15 @@ describe('Vistara core frontend helpers', () => {
     expect(isLocalWallpaper({ sourceType: 'remote', provider: 'vistara-open' })).toBe(false)
     expect(isLocalWallpaper({ provider: 'wallhaven' })).toBe(false)
     expect(formatQualityLabel('original' as QualityTier)).toBe('Original')
+  })
+
+  it('parses and clamps custom resolution and FPS inputs cleanly', () => {
+    expect(parseClampedDimension('2560', CUSTOM_LIMITS.width.min, CUSTOM_LIMITS.width.max, 3840)).toBe(2560)
+    expect(parseClampedDimension('', CUSTOM_LIMITS.width.min, CUSTOM_LIMITS.width.max, 3840)).toBe(3840)
+    expect(parseClampedDimension('100', CUSTOM_LIMITS.width.min, CUSTOM_LIMITS.width.max, 3840)).toBe(640)
+    expect(parseClampedDimension('99999', CUSTOM_LIMITS.width.min, CUSTOM_LIMITS.width.max, 3840)).toBe(7680)
+    expect(parseClampedDimension(' 1440px ', CUSTOM_LIMITS.height.min, CUSTOM_LIMITS.height.max, 2160)).toBe(1440)
+    expect(parseClampedDimension('12', CUSTOM_LIMITS.fps.min, CUSTOM_LIMITS.fps.max, 60)).toBe(15)
+    expect(parseClampedDimension('240', CUSTOM_LIMITS.fps.min, CUSTOM_LIMITS.fps.max, 60)).toBe(144)
   })
 })

@@ -19,6 +19,18 @@ pub struct SystemEventListenerHandle {
     inner: Option<windows_events::WindowsEventListener>,
 }
 
+pub fn enable_dpi_awareness() {
+    #[cfg(windows)]
+    windows::enable_per_monitor_dpi_awareness();
+}
+
+pub fn destroy_live_hwnd(hwnd: isize) {
+    #[cfg(windows)]
+    windows::destroy_live_hwnd(hwnd);
+    #[cfg(not(windows))]
+    let _ = hwnd;
+}
+
 impl SystemEventListenerHandle {
     pub fn shutdown(&mut self) {
         #[cfg(windows)]

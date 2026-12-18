@@ -28,6 +28,7 @@ struct SystemEventsState(Mutex<Option<platform::SystemEventListenerHandle>>);
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    platform::enable_dpi_awareness();
     let root = app_data_root();
     logging::init_logging(&root.join("logs"));
     tracing::info!("Starting Vistara v1.0.0");
@@ -60,6 +61,10 @@ pub fn run() {
     tauri::Builder::default()
         .manage(state)
         .setup(move |app| {
+            {
+                let st = app.state::<AppState>();
+                st.engine.inner.lock().unwrap().refresh_monitors(&st.db);
+            }
             let (mut event_rx, event_handle) = platform::spawn_system_event_listener()?;
             app.manage(SystemEventsState(Mutex::new(Some(event_handle))));
             let startup_app = app.handle().clone();
@@ -360,6 +365,18 @@ pub fn run() {
             commands::install_plugin,
             commands::remove_plugin,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Vistara application");
+        .build(tauri::generate_context!())
+        .expect("error while building Vistara application")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
+                if let Some(st) = app.try_state::<AppState>() {
+                    st.engine.teardown_all_live_hosts(app);
+                }
+                if let Some(events) = app.try_state::<SystemEventsState>() {
+                    if let Ok(mut slot) = events.0.lock() {
+                        if let Some(handle) = slot.as_mut() { handle.shutdown(); }
+                    }
+                }
+            }
+        });
 }

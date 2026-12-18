@@ -8,6 +8,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayDevicesW, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, DEVMODEW,
     DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFOEXW,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
@@ -17,15 +18,57 @@ use windows_sys::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetParent,
-    GetSystemMetrics, GetWindowLongW, GetWindowRect, IsWindow, IsWindowVisible,
-    SendMessageTimeoutW, SetParent, SetWindowLongW, SetWindowPos, SystemParametersInfoW,
-    GWL_EXSTYLE, GWL_STYLE, HWND_BOTTOM, HWND_TOP, MONITORINFOF_PRIMARY, SMTO_NORMAL,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPIF_SENDCHANGE,
-    SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_DLGFRAME,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
+    DestroyWindow, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow,
+    GetParent, GetSystemMetrics, GetWindowLongW, GetWindowRect, IsWindow, IsWindowVisible,
+    SendMessageTimeoutW, SetParent, SetWindowLongW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE, HWND_BOTTOM, HWND_TOP, MONITORINFOF_PRIMARY,
+    SMTO_NORMAL, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS,
+    WS_DLGFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
 };
+
+pub fn enable_per_monitor_dpi_awareness() {
+    let user32_name = to_wide("user32.dll");
+    let function_name = b"SetProcessDpiAwarenessContext\0";
+    unsafe {
+        let mut module = GetModuleHandleW(user32_name.as_ptr());
+        if module.is_null() {
+            module = LoadLibraryW(user32_name.as_ptr());
+        }
+        if module.is_null() {
+            tracing::warn!("Unable to load user32.dll for per-monitor DPI awareness");
+            return;
+        }
+        let Some(proc) = GetProcAddress(module, function_name.as_ptr()) else {
+            tracing::warn!("SetProcessDpiAwarenessContext is unavailable");
+            return;
+        };
+        let set_awareness: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32 =
+            std::mem::transmute(proc);
+        if set_awareness((-4isize) as *mut std::ffi::c_void) != 0 {
+            tracing::info!("Enabled Per-Monitor V2 DPI awareness");
+        } else {
+            tracing::warn!("Failed to enable Per-Monitor V2 DPI awareness");
+        }
+    }
+}
+
+pub fn compute_workerw_relative_rect(
+    monitor_x: i32,
+    monitor_y: i32,
+    width: u32,
+    height: u32,
+    workerw_left: i32,
+    workerw_top: i32,
+) -> (i32, i32, i32, i32) {
+    (
+        monitor_x.saturating_sub(workerw_left),
+        monitor_y.saturating_sub(workerw_top),
+        width.max(1) as i32,
+        height.max(1) as i32,
+    )
+}
 
 use super::{classify_aspect_ratio, recommend_quality_for_resolution, DetectedMonitor, FitMode};
 use crate::error::{VistaraError, VistaraResult};
@@ -423,16 +466,28 @@ pub fn reposition_live_hwnd(
     if !is_window_valid(hwnd_raw) {
         return Err(VistaraError::Platform("Invalid live host HWND".into()));
     }
-    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
-    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let workerw = find_or_spawn_workerw()?;
+    let (ww_left, ww_top) = unsafe {
+        let mut rect: RECT = std::mem::zeroed();
+        if GetWindowRect(workerw, &mut rect) != 0 {
+            (rect.left, rect.top)
+        } else {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+            )
+        }
+    };
+    let (rel_x, rel_y, width, height) =
+        compute_workerw_relative_rect(x, y, width, height, ww_left, ww_top);
     if unsafe {
         SetWindowPos(
             hwnd,
             HWND_BOTTOM,
-            x.saturating_sub(vx),
-            y.saturating_sub(vy),
-            width as i32,
-            height as i32,
+            rel_x,
+            rel_y,
+            width,
+            height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOZORDER,
         )
     } == 0
@@ -534,10 +589,19 @@ pub fn attach_window_to_desktop(
             return Err(VistaraError::Platform("SetParent(WorkerW) failed".into()));
         }
 
-        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        let rel_x = x.saturating_sub(vx);
-        let rel_y = y.saturating_sub(vy);
+        let (ww_left, ww_top) = {
+            let mut rect: RECT = std::mem::zeroed();
+            if GetWindowRect(workerw, &mut rect) != 0 {
+                (rect.left, rect.top)
+            } else {
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                )
+            }
+        };
+        let (rel_x, rel_y, width, height) =
+            compute_workerw_relative_rect(x, y, width, height, ww_left, ww_top);
 
         let progman_name = to_wide("Progman");
         let progman = FindWindowW(progman_name.as_ptr(), null());
@@ -557,8 +621,8 @@ pub fn attach_window_to_desktop(
             insert_after,
             rel_x,
             rel_y,
-            width as i32,
-            height as i32,
+            width,
+            height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
         ) == 0
         {
@@ -569,6 +633,50 @@ pub fn attach_window_to_desktop(
         tracing::info!(hwnd = hwnd_raw, workerw = ?workerw, rel_x, rel_y, width, height, "Attached live host to desktop");
     }
     Ok(())
+}
+
+pub fn destroy_live_hwnd(hwnd_raw: isize) {
+    if is_window_valid(hwnd_raw) {
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            ShowWindow(hwnd, SW_HIDE);
+            SetParent(hwnd, null_mut());
+            DestroyWindow(hwnd);
+        }
+    }
+}
+
+#[cfg(test)]
+mod workerw_rect_tests {
+    use super::compute_workerw_relative_rect;
+
+    #[test]
+    fn positive_coordinates_are_relative_to_workerw() {
+        assert_eq!(
+            compute_workerw_relative_rect(300, 200, 800, 600, 100, 50),
+            (200, 150, 800, 600)
+        );
+    }
+
+    #[test]
+    fn negative_coordinates_left_and_above_primary_are_preserved() {
+        assert_eq!(
+            compute_workerw_relative_rect(-1920, -160, 1920, 1080, 0, 0),
+            (-1920, -160, 1920, 1080)
+        );
+    }
+
+    #[test]
+    fn mixed_dpi_physical_rectangles_are_preserved() {
+        assert_eq!(
+            compute_workerw_relative_rect(0, 0, 2560, 1600, 0, 0),
+            (0, 0, 2560, 1600)
+        );
+        assert_eq!(
+            compute_workerw_relative_rect(2560, 0, 1920, 1080, 0, 0),
+            (2560, 0, 1920, 1080)
+        );
+    }
 }
 
 pub fn detach_window_from_desktop(hwnd_raw: isize) {
