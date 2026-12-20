@@ -1,6 +1,6 @@
 [package]
 name = "vistara"
-version = "1.0.0"
+version = "1.1.0"
 description = "Vistara — Open-Source Windows Wallpaper Engine"
 authors = ["Vistara Contributors"]
 license = "MIT"

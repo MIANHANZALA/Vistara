@@ -1240,16 +1240,16 @@ mod tests {
     #[test]
     fn normalize_mf_path_strips_windows_verbatim_prefixes() {
         assert_eq!(
-            normalize_mf_path(Path::new(r"\\?\C:\Users\ahsan\video.mp4")),
-            r"C:\Users\ahsan\video.mp4"
+            normalize_mf_path(Path::new(r"\\?\C:\Users\demo\video.mp4")),
+            r"C:\Users\demo\video.mp4"
         );
         assert_eq!(
             normalize_mf_path(Path::new(r"\\?\UNC\server\share\video.mp4")),
             r"\\server\share\video.mp4"
         );
         assert_eq!(
-            normalize_mf_path(Path::new(r"C:\Users\ahsan\video.mp4")),
-            r"C:\Users\ahsan\video.mp4"
+            normalize_mf_path(Path::new(r"C:\Users\demo\video.mp4")),
+            r"C:\Users\demo\video.mp4"
         );
     }
 

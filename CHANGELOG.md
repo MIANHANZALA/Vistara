@@ -2,6 +2,34 @@
 
 All notable changes to **Vistara** are documented in this file.
 
+## [1.1.0] - 2026-12-20
+### Added
+- **Native D3D11 + Media Foundation Zero-Copy Video Renderer (`d3d11_video.rs`)**:
+  - Hardware-accelerated `NV12` decoding via `MFCreateDXGIDeviceManager` and `IMFSourceReader` with `MF_LOW_LATENCY = 1` and zero CPU readback.
+  - Shared single-slice `NV12` SRV texture with compiled BT.709 `NV12 → BGRA` HLSL shader (`D3DCompile`) and DirectComposition `DXGI_SWAP_EFFECT_FLIP_DISCARD` presentation attached to `WorkerW`.
+  - Shared decode stream across multiple monitors displaying the same video.
+  - One-shot decoder readiness handshake so initialization failures cleanly fall back without leaving a blank wallpaper.
+- **CPU-Only Media Foundation + Win32 GDI Fallback (`cpu_video.rs`)**:
+  - Automatic fallback when D3D11/DXVA is unavailable, with `WS_EX_LAYERED` support for Windows 11 24H2+ `Progman` (`WS_EX_NOREDIRECTIONBITMAP`) and verbatim `\\?\` path normalization.
+- **Verified Apply Handshake, Remove Wallpaper & Runtime Diagnostics**:
+  - Verified `apply_and_verify` notifications, editable Custom width/height/FPS inputs, per-monitor **Remove from Desktop** (restoring previous Windows static wallpaper), and runtime diagnostics panel.
+- **Event-Driven Win32 System Monitor (Phase 1A)**:
+  - Replaced high-frequency polling with Win32 display, Explorer restart, session lock/unlock, and power event listeners.
+- **Documentation & Visual Assets**:
+  - Rewrote `README.md` with banner and real application screenshots in `docs/images/`.
+  - Added `docs/BUILDING.md`, `docs/TROUBLESHOOTING.md`, and `docs/PERFORMANCE.md`; updated `docs/INSTALLATION.md`, `docs/ARCHITECTURE.md`, and `docs/THIRD_PARTY_NOTICES.md`.
+
+### Changed
+- **Minimize-to-Tray WebView2 Destruction**: Both minimizing (`_`) and closing (`X`) the main window now destroy the WebView2 UI process tree immediately (~660 MB freed) while native wallpapers continue running; left-clicking the tray icon recreates the UI on demand.
+- **RAM Optimization**: Replaced per-monitor `ID3D11VideoProcessor` with a shared `NV12 → BGRA` HLSL shader, reducing dual-monitor 4K Working Set from `390.1 MB` to `246.6 MB` (`~28 MB` app-only memory + `218.6 MB` shared GPU buffers on integrated GPU).
+- **Production Packaging**: Added `custom-protocol` feature and official `npm run tauri:build` script.
+
+### Fixed
+- Local wallpaper import preview, video poster thumbnails, and direct Apply workflow (never invokes remote download pipeline).
+- Windows 11 24H2+ (Build 26300) child `WorkerW` attachment and Per-Monitor V2 DPI rectangle calculations.
+- Clean teardown of Vistara-owned live host windows on exit without leaving orphaned processes.
+- Removed hardcoded personal paths from unit tests and aligned version logging to `env!("CARGO_PKG_VERSION")`.
+
 ## [1.0.0] - 2026-12-18
 ### Added
 - **Vistara v1.0.0 Production Release**: Verified Windows desktop wallpaper engine with Rust core, Tauri 2, React 19 + TypeScript, and SQLite v3 persistence.

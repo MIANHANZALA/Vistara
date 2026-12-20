@@ -76,7 +76,7 @@ pub fn run() {
     platform::enable_dpi_awareness();
     let root = app_data_root();
     logging::init_logging(&root.join("logs"));
-    tracing::info!("Starting Vistara v1.0.0");
+    tracing::info!("Starting Vistara v{}", env!("CARGO_PKG_VERSION"));
     let start_minimized = std::env::args().any(|arg| arg == "--minimized");
 
     let cache_dir = root.join("cache");

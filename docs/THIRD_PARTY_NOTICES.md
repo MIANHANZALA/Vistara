@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-Vistara is licensed under the **MIT License** ([LICENSE](LICENSE)) and bundles or depends on the following open-source packages. All listed dependencies are MIT, Apache-2.0, ISC, BSD, or MPL-2.0 / compatible with MIT open-source distribution.
+Vistara is licensed under the **MIT License** ([LICENSE](../LICENSE)) and bundles or depends on the following open-source packages. All listed dependencies are MIT, Apache-2.0, ISC, BSD, or MPL-2.0 / compatible with MIT open-source distribution.
 
 ## Rust Crates (`src-tauri/Cargo.toml`)
 | Crate | Purpose | License |
@@ -13,7 +13,7 @@ Vistara is licensed under the **MIT License** ([LICENSE](LICENSE)) and bundles o
 | `sha2` / `hex` | Streaming SHA-256 integrity verification | MIT / Apache-2.0 |
 | `image` | Image dimension & format inspection | MIT / Apache-2.0 |
 | `sysinfo` | CPU and memory telemetry | MIT |
-| `windows` / `windows-sys` | Win32 `WorkerW`, `IDesktopWallpaper`, `IFileOpenDialog`, Registry | MIT / Apache-2.0 |
+| `windows` / `windows-sys` | Win32 `WorkerW`, `IDesktopWallpaper`, `IFileOpenDialog`, `Media Foundation`, `Direct3D 11`, `DXGI`, `DirectComposition`, `D3DCompile`, Registry | MIT / Apache-2.0 |
 | `chrono`, `uuid`, `dirs`, `thiserror`, `tracing`, `tracing-subscriber` | Timestamps, IDs, paths, errors, structured logging | MIT / Apache-2.0 |
 
 ## Frontend Packages (`package.json`)

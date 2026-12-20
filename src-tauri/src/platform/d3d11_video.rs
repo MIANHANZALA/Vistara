@@ -1586,11 +1586,13 @@ mod tests {
     fn probe_d3d11_video_hardware_decode_prototype() {
         #[cfg(windows)]
         {
-            let sample = Path::new(
-                r"C:\Users\ahsan\AppData\Local\Vistara\library\ef6fe175-4b09-487d-b6a0-d6ba4261b128.mp4",
-            );
+            let Some(sample_os) = std::env::var_os("VISTARA_TEST_VIDEO") else {
+                println!("Skipping hardware prototype probe: set VISTARA_TEST_VIDEO to run");
+                return;
+            };
+            let sample = Path::new(&sample_os);
             if !sample.is_file() {
-                println!("Skipping hardware prototype probe: sample MP4 not present");
+                println!("Skipping hardware prototype probe: VISTARA_TEST_VIDEO file not found");
                 return;
             }
             let res = win_impl::run_hardware_prototype_probe(sample);
