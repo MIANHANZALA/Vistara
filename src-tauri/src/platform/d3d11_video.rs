@@ -28,27 +28,31 @@ mod win_impl {
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
-    use windows::core::{Interface, GUID, HSTRING, PROPVARIANT};
-    use windows::Win32::Foundation::{HWND as WIN_HWND, RECT as WIN_RECT};
-    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
+    use windows::core::{s, Interface, GUID, HSTRING, PROPVARIANT};
+    use windows::Win32::Foundation::HWND as WIN_HWND;
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    use windows::Win32::Graphics::Direct3D::{
+        ID3DBlob, D3D11_SRV_DIMENSION_TEXTURE2D, D3D_DRIVER_TYPE_HARDWARE,
+        D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+    };
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
-        ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
-        ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
-        ID3D11VideoProcessorOutputView, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-        D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
-        D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_RGBA, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-        D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
-        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-        D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
-        D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
+        D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+        ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
+        ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER,
+        D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD,
+        D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC,
+        D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV,
+        D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT,
+        D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, D3D11_CPU_ACCESS_WRITE,
     };
     use windows::Win32::Graphics::DirectComposition::{
         DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+        DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12,
+        DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
         IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISwapChain1, DXGI_PRESENT,
@@ -59,7 +63,7 @@ mod win_impl {
         IMFAttributes, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFSample, IMFSourceReader,
         MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateMediaType,
         MFCreateSourceReaderFromURL, MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_NV12,
-        MFSTARTUP_NOSOCKET, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+        MFSTARTUP_NOSOCKET, MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
         MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READERF_ENDOFSTREAM,
         MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
         MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_VERSION,
@@ -79,6 +83,47 @@ mod win_impl {
     use crate::platform::{windows as win_plat, FitMode};
 
     const CLASS_NAME: &str = "VistaraD3D11LiveHost";
+    const BG_COLOR: [f32; 4] = [0x0B as f32 / 255.0, 0x0E as f32 / 255.0, 0x14 as f32 / 255.0, 1.0];
+
+    const NV12_HLSL: &str = r#"
+cbuffer FitParams : register(b0) {
+    float4 uvRect; // x = u0, y = v0, z = uScale, w = vScale
+};
+
+struct VSOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+VSOut VSMain(uint id : SV_VertexID) {
+    VSOut o;
+    float2 p = float2((id == 2) ? 3.0 : -1.0, (id == 1) ? 3.0 : -1.0);
+    o.pos = float4(p, 0.0, 1.0);
+    float2 t = float2((p.x + 1.0) * 0.5, 1.0 - (p.y + 1.0) * 0.5);
+    o.uv = uvRect.xy + t * uvRect.zw;
+    return o;
+}
+
+Texture2D<float>  texY  : register(t0);
+Texture2D<float2> texUV : register(t1);
+SamplerState      samp  : register(s0);
+
+float4 PSMain(VSOut i) : SV_Target {
+    float y = (texY.Sample(samp, i.uv) - 16.0 / 255.0) * (255.0 / 219.0);
+    float2 uv = (texUV.Sample(samp, i.uv) - 128.0 / 255.0) * (255.0 / 224.0);
+    // BT.709 limited-range NV12 -> RGB
+    float r = y + 1.5748 * uv.y;
+    float g = y - 0.187324 * uv.x - 0.468124 * uv.y;
+    float b = y + 1.8556 * uv.x;
+    return float4(saturate(float3(r, g, b)), 1.0);
+}
+"#;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FitParams {
+        uv_rect: [f32; 4],
+    }
 
     fn to_wide(s: &str) -> Vec<u16> {
         OsStr::new(s)
@@ -87,15 +132,61 @@ mod win_impl {
             .collect()
     }
 
+    unsafe fn compile_shader(
+        source: &str,
+        entry: windows::core::PCSTR,
+        target: windows::core::PCSTR,
+    ) -> VistaraResult<ID3DBlob> {
+        let mut blob: Option<ID3DBlob> = None;
+        let mut err_blob: Option<ID3DBlob> = None;
+        let res = D3DCompile(
+            source.as_ptr() as *const _,
+            source.len(),
+            None,
+            None,
+            None,
+            entry,
+            target,
+            0,
+            0,
+            &mut blob,
+            Some(&mut err_blob),
+        );
+        if let Err(e) = res {
+            let msg = if let Some(eb) = err_blob {
+                let slice = std::slice::from_raw_parts(
+                    eb.GetBufferPointer() as *const u8,
+                    eb.GetBufferSize(),
+                );
+                String::from_utf8_lossy(slice).trim().to_string()
+            } else {
+                e.to_string()
+            };
+            return Err(VistaraError::Platform(format!("D3DCompile failed: {msg}")));
+        }
+        blob.ok_or_else(|| VistaraError::Platform("D3DCompile returned null blob".into()))
+    }
+
+    struct SharedNv12Surface {
+        width: u32,
+        height: u32,
+        texture: ID3D11Texture2D,
+        srv_y: ID3D11ShaderResourceView,
+        srv_uv: ID3D11ShaderResourceView,
+    }
+
     struct SharedD3D11Context {
         device: ID3D11Device,
-        _context: ID3D11DeviceContext,
-        video_device: ID3D11VideoDevice,
-        video_context: ID3D11VideoContext,
+        context: ID3D11DeviceContext,
         dxgi_factory: IDXGIFactory2,
         dxgi_manager: IMFDXGIDeviceManager,
         _reset_token: u32,
         dcomp_device: IDCompositionDevice,
+        vs: ID3D11VertexShader,
+        ps: ID3D11PixelShader,
+        sampler: ID3D11SamplerState,
+        fit_cb: ID3D11Buffer,
+        draw_lock: Mutex<()>,
     }
 
     unsafe impl Send for SharedD3D11Context {}
@@ -121,8 +212,9 @@ mod win_impl {
                 )
                 .map_err(|e| VistaraError::Platform(format!("D3D11CreateDevice: {e}")))?;
 
-                let device = device
-                    .ok_or_else(|| VistaraError::Platform("D3D11CreateDevice returned null".into()))?;
+                let device = device.ok_or_else(|| {
+                    VistaraError::Platform("D3D11CreateDevice returned null".into())
+                })?;
                 let context = context.ok_or_else(|| {
                     VistaraError::Platform("D3D11CreateDevice returned null context".into())
                 })?;
@@ -131,13 +223,6 @@ mod win_impl {
                     .cast()
                     .map_err(|e| VistaraError::Platform(format!("cast ID3D11Multithread: {e}")))?;
                 let _ = multithread.SetMultithreadProtected(true);
-
-                let video_device: ID3D11VideoDevice = device
-                    .cast()
-                    .map_err(|e| VistaraError::Platform(format!("cast ID3D11VideoDevice: {e}")))?;
-                let video_context: ID3D11VideoContext = context
-                    .cast()
-                    .map_err(|e| VistaraError::Platform(format!("cast ID3D11VideoContext: {e}")))?;
 
                 let dxgi_device: IDXGIDevice = device
                     .cast()
@@ -163,21 +248,155 @@ mod win_impl {
                 let dcomp_device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)
                     .map_err(|e| VistaraError::Platform(format!("DCompositionCreateDevice: {e}")))?;
 
+                let vs_blob = compile_shader(NV12_HLSL, s!("VSMain"), s!("vs_5_0"))?;
+                let ps_blob = compile_shader(NV12_HLSL, s!("PSMain"), s!("ps_5_0"))?;
+                let vs_bytes = std::slice::from_raw_parts(
+                    vs_blob.GetBufferPointer() as *const u8,
+                    vs_blob.GetBufferSize(),
+                );
+                let ps_bytes = std::slice::from_raw_parts(
+                    ps_blob.GetBufferPointer() as *const u8,
+                    ps_blob.GetBufferSize(),
+                );
+                let mut vs: Option<ID3D11VertexShader> = None;
+                device
+                    .CreateVertexShader(vs_bytes, None, Some(&mut vs))
+                    .map_err(|e| VistaraError::Platform(format!("CreateVertexShader: {e}")))?;
+                let vs = vs.ok_or_else(|| {
+                    VistaraError::Platform("CreateVertexShader returned null".into())
+                })?;
+                let mut ps: Option<ID3D11PixelShader> = None;
+                device
+                    .CreatePixelShader(ps_bytes, None, Some(&mut ps))
+                    .map_err(|e| VistaraError::Platform(format!("CreatePixelShader: {e}")))?;
+                let ps = ps.ok_or_else(|| {
+                    VistaraError::Platform("CreatePixelShader returned null".into())
+                })?;
+
+                let samp_desc = D3D11_SAMPLER_DESC {
+                    Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                    AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    MipLODBias: 0.0,
+                    MaxAnisotropy: 1,
+                    ComparisonFunc: D3D11_COMPARISON_NEVER,
+                    BorderColor: [0.0; 4],
+                    MinLOD: 0.0,
+                    MaxLOD: f32::MAX,
+                };
+                let mut sampler: Option<ID3D11SamplerState> = None;
+                device
+                    .CreateSamplerState(&samp_desc, Some(&mut sampler))
+                    .map_err(|e| VistaraError::Platform(format!("CreateSamplerState: {e}")))?;
+                let sampler = sampler.ok_or_else(|| {
+                    VistaraError::Platform("CreateSamplerState returned null".into())
+                })?;
+
+                let cb_desc = D3D11_BUFFER_DESC {
+                    ByteWidth: std::mem::size_of::<FitParams>() as u32,
+                    Usage: D3D11_USAGE_DYNAMIC,
+                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                    MiscFlags: 0,
+                    StructureByteStride: 0,
+                };
+                let mut fit_cb: Option<ID3D11Buffer> = None;
+                device
+                    .CreateBuffer(&cb_desc, None, Some(&mut fit_cb))
+                    .map_err(|e| VistaraError::Platform(format!("CreateBuffer(fit_cb): {e}")))?;
+                let fit_cb = fit_cb
+                    .ok_or_else(|| VistaraError::Platform("CreateBuffer returned null".into()))?;
+
                 Ok(Self {
                     device,
-                    _context: context,
-                    video_device,
-                    video_context,
+                    context,
                     dxgi_factory,
                     dxgi_manager,
                     _reset_token: reset_token,
                     dcomp_device,
+                    vs,
+                    ps,
+                    sampler,
+                    fit_cb,
+                    draw_lock: Mutex::new(()),
+                })
+            }
+        }
+
+        fn create_shared_nv12_surface(
+            &self,
+            width: u32,
+            height: u32,
+        ) -> Result<SharedNv12Surface, String> {
+            unsafe {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: width.max(2),
+                    Height: height.max(2),
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_NV12,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut texture: Option<ID3D11Texture2D> = None;
+                self.device
+                    .CreateTexture2D(&desc, None, Some(&mut texture))
+                    .map_err(|e| format!("CreateTexture2D(NV12): {e}"))?;
+                let texture = texture.ok_or("CreateTexture2D(NV12) returned null")?;
+
+                let y_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R8_UNORM,
+                    ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_SRV {
+                            MostDetailedMip: 0,
+                            MipLevels: 1,
+                        },
+                    },
+                };
+                let mut srv_y: Option<ID3D11ShaderResourceView> = None;
+                self.device
+                    .CreateShaderResourceView(&texture, Some(&y_desc), Some(&mut srv_y))
+                    .map_err(|e| format!("CreateSRV(NV12 Y): {e}"))?;
+                let srv_y = srv_y.ok_or("CreateSRV(NV12 Y) returned null")?;
+
+                let uv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R8G8_UNORM,
+                    ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_SRV {
+                            MostDetailedMip: 0,
+                            MipLevels: 1,
+                        },
+                    },
+                };
+                let mut srv_uv: Option<ID3D11ShaderResourceView> = None;
+                self.device
+                    .CreateShaderResourceView(&texture, Some(&uv_desc), Some(&mut srv_uv))
+                    .map_err(|e| format!("CreateSRV(NV12 UV): {e}"))?;
+                let srv_uv = srv_uv.ok_or("CreateSRV(NV12 UV) returned null")?;
+
+                Ok(SharedNv12Surface {
+                    width,
+                    height,
+                    texture,
+                    srv_y,
+                    srv_uv,
                 })
             }
         }
 
         fn trim(&self) {
             unsafe {
+                self.context.ClearState();
+                self.context.Flush();
                 if let Ok(dxgi3) = self.device.cast::<IDXGIDevice3>() {
                     dxgi3.Trim();
                 }
@@ -205,16 +424,6 @@ mod win_impl {
         }
     }
 
-    struct VideoProcessorState {
-        src_w: u32,
-        src_h: u32,
-        dst_w: u32,
-        dst_h: u32,
-        enumerator: ID3D11VideoProcessorEnumerator,
-        processor: ID3D11VideoProcessor,
-        output_view: ID3D11VideoProcessorOutputView,
-    }
-
     struct D3D11Presenter {
         ctx: Arc<SharedD3D11Context>,
         _dcomp_target: IDCompositionTarget,
@@ -222,7 +431,6 @@ mod win_impl {
         swap_chain: IDXGISwapChain1,
         width: u32,
         height: u32,
-        vp: Option<VideoProcessorState>,
     }
 
     unsafe impl Send for D3D11Presenter {}
@@ -286,89 +494,8 @@ mod win_impl {
                     swap_chain,
                     width: w,
                     height: h,
-                    vp: None,
                 })
             }
-        }
-
-        fn ensure_video_processor(
-            &mut self,
-            src_w: u32,
-            src_h: u32,
-        ) -> Result<&VideoProcessorState, String> {
-            let needs_rebuild = match &self.vp {
-                Some(vp) => {
-                    vp.src_w != src_w
-                        || vp.src_h != src_h
-                        || vp.dst_w != self.width
-                        || vp.dst_h != self.height
-                }
-                None => true,
-            };
-            if needs_rebuild {
-                unsafe {
-                    let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
-                        InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-                        InputFrameRate: DXGI_RATIONAL {
-                            Numerator: 60,
-                            Denominator: 1,
-                        },
-                        InputWidth: src_w.max(1),
-                        InputHeight: src_h.max(1),
-                        OutputFrameRate: DXGI_RATIONAL {
-                            Numerator: 60,
-                            Denominator: 1,
-                        },
-                        OutputWidth: self.width.max(1),
-                        OutputHeight: self.height.max(1),
-                        Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
-                    };
-                    let enumerator = self
-                        .ctx
-                        .video_device
-                        .CreateVideoProcessorEnumerator(&content_desc)
-                        .map_err(|e| format!("CreateVideoProcessorEnumerator: {e}"))?;
-                    let processor = self
-                        .ctx
-                        .video_device
-                        .CreateVideoProcessor(&enumerator, 0)
-                        .map_err(|e| format!("CreateVideoProcessor: {e}"))?;
-
-                    let back_buffer: ID3D11Texture2D = self
-                        .swap_chain
-                        .GetBuffer(0)
-                        .map_err(|e| format!("SwapChain::GetBuffer(0): {e}"))?;
-                    let ov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                        ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                        Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                            Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
-                        },
-                    };
-                    let mut output_view: Option<ID3D11VideoProcessorOutputView> = None;
-                    self.ctx
-                        .video_device
-                        .CreateVideoProcessorOutputView(
-                            &back_buffer,
-                            &enumerator,
-                            &ov_desc,
-                            Some(&mut output_view),
-                        )
-                        .map_err(|e| format!("CreateVideoProcessorOutputView: {e}"))?;
-                    let output_view =
-                        output_view.ok_or("CreateVideoProcessorOutputView returned null")?;
-
-                    self.vp = Some(VideoProcessorState {
-                        src_w,
-                        src_h,
-                        dst_w: self.width,
-                        dst_h: self.height,
-                        enumerator,
-                        processor,
-                        output_view,
-                    });
-                }
-            }
-            Ok(self.vp.as_ref().expect("video processor initialized"))
         }
 
         fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
@@ -377,7 +504,6 @@ mod win_impl {
             if self.width == w && self.height == h {
                 return Ok(());
             }
-            self.vp = None;
             unsafe {
                 self.swap_chain
                     .ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0))
@@ -388,10 +514,9 @@ mod win_impl {
             Ok(())
         }
 
-        fn present_nv12(
+        fn present_nv12_srv(
             &mut self,
-            texture: &ID3D11Texture2D,
-            subresource: u32,
+            surface: &SharedNv12Surface,
             src_w: u32,
             src_h: u32,
             fit_mode: FitMode,
@@ -401,91 +526,73 @@ mod win_impl {
             let (src_r, dst_r) =
                 compute_fit_rects(src_w as i32, src_h as i32, dst_w as i32, dst_h as i32, fit_mode);
 
-            let ctx = Arc::clone(&self.ctx);
-            let vp = self.ensure_video_processor(src_w, src_h)?;
-            let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                FourCC: 0,
-                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_VPIV {
-                        MipSlice: 0,
-                        ArraySlice: subresource,
-                    },
-                },
+            let tex_w = surface.width.max(1) as f32;
+            let tex_h = surface.height.max(1) as f32;
+            let fit = FitParams {
+                uv_rect: [
+                    src_r.x as f32 / tex_w,
+                    src_r.y as f32 / tex_h,
+                    src_r.w as f32 / tex_w,
+                    src_r.h as f32 / tex_h,
+                ],
             };
 
+            let _draw_guard = self
+                .ctx
+                .draw_lock
+                .lock()
+                .map_err(|_| "d3d11 draw mutex poisoned")?;
+
             unsafe {
-                let mut input_view: Option<ID3D11VideoProcessorInputView> = None;
-                ctx.video_device
-                    .CreateVideoProcessorInputView(
-                        texture,
-                        &vp.enumerator,
-                        &iv_desc,
-                        Some(&mut input_view),
-                    )
-                    .map_err(|e| format!("CreateVideoProcessorInputView: {e}"))?;
-                let input_view =
-                    input_view.ok_or("CreateVideoProcessorInputView returned null")?;
+                let back_buffer: ID3D11Texture2D = self
+                    .swap_chain
+                    .GetBuffer(0)
+                    .map_err(|e| format!("SwapChain::GetBuffer(0): {e}"))?;
+                let mut rtv: Option<ID3D11RenderTargetView> = None;
+                self.ctx
+                    .device
+                    .CreateRenderTargetView(&back_buffer, None, Some(&mut rtv))
+                    .map_err(|e| format!("CreateRenderTargetView: {e}"))?;
+                let rtv = rtv.ok_or("CreateRenderTargetView returned null")?;
 
-                let bg = D3D11_VIDEO_COLOR {
-                    Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_COLOR_0 {
-                        RGBA: D3D11_VIDEO_COLOR_RGBA {
-                            R: 0x0B as f32 / 255.0,
-                            G: 0x0E as f32 / 255.0,
-                            B: 0x14 as f32 / 255.0,
-                            A: 1.0,
-                        },
-                    },
-                };
-                ctx.video_context
-                    .VideoProcessorSetOutputBackgroundColor(&vp.processor, false, &bg);
-                ctx.video_context.VideoProcessorSetStreamFrameFormat(
-                    &vp.processor,
-                    0,
-                    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-                );
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                self.ctx
+                    .context
+                    .Map(&self.ctx.fit_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                    .map_err(|e| format!("Map(fit_cb): {e}"))?;
+                std::ptr::copy_nonoverlapping(&fit, mapped.pData as *mut FitParams, 1);
+                self.ctx.context.Unmap(&self.ctx.fit_cb, 0);
 
-                let src_rect = WIN_RECT {
-                    left: src_r.x,
-                    top: src_r.y,
-                    right: src_r.x + src_r.w,
-                    bottom: src_r.y + src_r.h,
+                let ctx = &self.ctx.context;
+                let rtvs = [Some(rtv.clone())];
+                ctx.OMSetRenderTargets(Some(&rtvs), None);
+                if dst_r.x > 0 || dst_r.y > 0 || dst_r.w < dst_w as i32 || dst_r.h < dst_h as i32 {
+                    ctx.ClearRenderTargetView(&rtv, &BG_COLOR);
+                }
+                let vp = D3D11_VIEWPORT {
+                    TopLeftX: dst_r.x as f32,
+                    TopLeftY: dst_r.y as f32,
+                    Width: dst_r.w.max(1) as f32,
+                    Height: dst_r.h.max(1) as f32,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
                 };
-                let dst_rect = WIN_RECT {
-                    left: dst_r.x,
-                    top: dst_r.y,
-                    right: dst_r.x + dst_r.w,
-                    bottom: dst_r.y + dst_r.h,
-                };
-                ctx.video_context.VideoProcessorSetStreamSourceRect(
-                    &vp.processor,
-                    0,
-                    true,
-                    Some(&src_rect),
-                );
-                ctx.video_context.VideoProcessorSetStreamDestRect(
-                    &vp.processor,
-                    0,
-                    true,
-                    Some(&dst_rect),
-                );
+                ctx.RSSetViewports(Some(&[vp]));
+                ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                ctx.IASetInputLayout(None);
+                ctx.VSSetShader(&self.ctx.vs, None);
+                let cbs = [Some(self.ctx.fit_cb.clone())];
+                ctx.VSSetConstantBuffers(0, Some(&cbs));
+                ctx.PSSetShader(&self.ctx.ps, None);
+                let srvs = [Some(surface.srv_y.clone()), Some(surface.srv_uv.clone())];
+                ctx.PSSetShaderResources(0, Some(&srvs));
+                let samps = [Some(self.ctx.sampler.clone())];
+                ctx.PSSetSamplers(0, Some(&samps));
+                ctx.Draw(3, 0);
 
-                let stream = D3D11_VIDEO_PROCESSOR_STREAM {
-                    Enable: true.into(),
-                    pInputSurface: std::mem::ManuallyDrop::new(Some(input_view)),
-                    ..std::mem::zeroed()
-                };
-                let streams = [stream];
-                let blt_res = ctx.video_context.VideoProcessorBlt(
-                    &vp.processor,
-                    &vp.output_view,
-                    0,
-                    &streams,
-                );
-                // Release the ManuallyDrop input view deterministically.
-                let mut stream_back = streams;
-                std::mem::ManuallyDrop::drop(&mut stream_back[0].pInputSurface);
-                blt_res.map_err(|e| format!("VideoProcessorBlt: {e}"))?;
+                // Unbind immediately so D3D11 doesn't retain references to SRVs/RTV.
+                ctx.PSSetShaderResources(0, Some(&[None, None]));
+                ctx.OMSetRenderTargets(Some(&[None]), None);
 
                 let hr = self.swap_chain.Present(0, DXGI_PRESENT(0));
                 if hr.is_err() {
@@ -496,7 +603,6 @@ mod win_impl {
         }
 
         fn release_resources(&mut self) {
-            self.vp = None;
             self.ctx.trim();
         }
     }
@@ -766,6 +872,8 @@ mod win_impl {
         attrs
             .SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)
             .map_err(|e| format!("SetUINT32(HW transforms=1): {e}"))?;
+        // Hint low-latency decode to shrink internal DXVA frame buffer queues.
+        let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
 
         let mf_path = normalize_mf_path(path);
         let url = HSTRING::from(mf_path.as_str());
@@ -825,6 +933,7 @@ mod win_impl {
         if let Some(tx) = ready_tx.take() {
             let _ = tx.try_send(Ok(()));
         }
+        let mut shared_nv12: Option<SharedNv12Surface> = None;
         let mut last_present = Instant::now() - Duration::from_secs(1);
         let mut last_diag = Instant::now() - Duration::from_secs(5);
         let mut fps_window_start = Instant::now();
@@ -852,6 +961,7 @@ mod win_impl {
                         break fps;
                     }
                     drop(guard);
+                    shared_nv12 = None;
                     ctx.trim();
                     emit_diag_to_subs(ctrl, width, height, 0.0, "paused", None);
                     guard = ctrl.subs.lock().map_err(|_| "stream mutex poisoned")?;
@@ -917,6 +1027,19 @@ mod win_impl {
                 .GetSubresourceIndex()
                 .map_err(|e| format!("IMFDXGIBuffer::GetSubresourceIndex: {e}"))?;
 
+            let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut src_desc);
+            let need_new = match &shared_nv12 {
+                Some(s) => s.width != src_desc.Width || s.height != src_desc.Height,
+                None => true,
+            };
+            if need_new {
+                shared_nv12 = Some(ctx.create_shared_nv12_surface(src_desc.Width, src_desc.Height)?);
+            }
+            let surface = shared_nv12.as_ref().expect("shared nv12 surface initialized");
+            ctx.context
+                .CopySubresourceRegion(&surface.texture, 0, 0, 0, 0, &texture, subresource, None);
+
             let targets: Vec<(Arc<Mutex<D3D11Presenter>>, FitMode)> = ctrl
                 .subs
                 .lock()
@@ -930,8 +1053,8 @@ mod win_impl {
 
             for (presenter, fit_mode) in targets {
                 if let Ok(mut p) = presenter.lock() {
-                    if let Err(err) = p.present_nv12(&texture, subresource, width, height, fit_mode) {
-                        tracing::warn!(error = %err, "D3D11 present_nv12 failed");
+                    if let Err(err) = p.present_nv12_srv(surface, width, height, fit_mode) {
+                        tracing::warn!(error = %err, "D3D11 present_nv12_srv failed");
                     }
                 }
             }
@@ -951,7 +1074,7 @@ mod win_impl {
                         width,
                         height,
                         target_fps,
-                        "D3D11 Media Foundation hardware decode active"
+                        "D3D11 Media Foundation hardware decode active (NV12 shader)"
                     );
                 }
                 reported_first_frame = true;
@@ -1377,8 +1500,16 @@ mod win_impl {
                 let subresource = dxgi_buf
                     .GetSubresourceIndex()
                     .map_err(|e| format!("GetSubresourceIndex: {e}"))?;
-                tracing::info!(path = %mf_path, width = w, height = h, subresource, "Prototype NV12 GPU sample decoded");
-                let _ = texture;
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                texture.GetDesc(&mut desc);
+                let _srv = ctx.create_shared_nv12_surface(desc.Width, desc.Height)?;
+                tracing::info!(
+                    path = %mf_path,
+                    width = w,
+                    height = h,
+                    subresource,
+                    "Prototype NV12 GPU sample + SRV verified"
+                );
                 Ok((w, h, subresource))
             })();
 
@@ -1465,7 +1596,9 @@ mod tests {
             let res = win_impl::run_hardware_prototype_probe(sample);
             match res {
                 Ok((w, h, sub)) => {
-                    println!("SUCCESS: Hardware NV12 GPU frame decoded: {w}x{h} subresource={sub}");
+                    println!(
+                        "SUCCESS: Hardware NV12 GPU frame + SRV shader verified: {w}x{h} subresource={sub}"
+                    );
                     assert!(w > 0 && h > 0);
                 }
                 Err(err) => {

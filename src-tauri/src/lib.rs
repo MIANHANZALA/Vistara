@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tauri::menu::{Menu, MenuItem};
-use tauri::tray::TrayIconBuilder;
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 use commands::AppState;
@@ -152,6 +152,27 @@ pub fn run() {
                     .icon(icon)
                     .menu(&menu)
                     .tooltip("Vistara — Open-Source Wallpaper Engine")
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            let app_clone = tray.app_handle().clone();
+                            tauri::async_runtime::spawn(async move {
+                                if ensure_main_window(&app_clone).is_ok() {
+                                    if let Some(st) = app_clone.try_state::<AppState>() {
+                                        let metrics =
+                                            st.engine.inner.lock().map(|mut guard| guard.sample_metrics());
+                                        if let Ok(metrics) = metrics {
+                                            let _ = app_clone.emit("system://metrics", &metrics);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    })
                     .on_menu_event(|app, event| match event.id.as_ref() {
                         "show" => {
                             let app_clone = app.clone();
@@ -354,24 +375,42 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if window.label() == "main" {
-                if let WindowEvent::CloseRequested { api, .. } = event {
-                    let app = window.app_handle();
-                    let minimize = app
-                        .state::<AppState>()
-                        .config
-                        .lock()
-                        .map(|c| c.minimize_to_tray)
-                        .unwrap_or(false);
-                    if minimize {
-                        api.prevent_close();
-                        let window = window.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let _ = window.destroy();
-                        });
-                    } else {
-                        app.state::<AppLifecycleState>().explicit_quit.store(true, Ordering::SeqCst);
-                        teardown_app(app);
+                match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        let app = window.app_handle();
+                        let minimize = app
+                            .state::<AppState>()
+                            .config
+                            .lock()
+                            .map(|c| c.minimize_to_tray)
+                            .unwrap_or(false);
+                        if minimize {
+                            api.prevent_close();
+                            let window = window.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = window.destroy();
+                            });
+                        } else {
+                            app.state::<AppLifecycleState>().explicit_quit.store(true, Ordering::SeqCst);
+                            teardown_app(app);
+                        }
                     }
+                    WindowEvent::Resized(_) if window.is_minimized().unwrap_or(false) => {
+                        let app = window.app_handle();
+                        let minimize = app
+                            .state::<AppState>()
+                            .config
+                            .lock()
+                            .map(|c| c.minimize_to_tray)
+                            .unwrap_or(false);
+                        if minimize {
+                            let window = window.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = window.destroy();
+                            });
+                        }
+                    }
+                    _ => {}
                 }
             }
         })
