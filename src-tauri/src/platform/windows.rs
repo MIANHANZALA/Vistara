@@ -450,7 +450,7 @@ pub fn probe_renderer_capabilities() -> super::RendererCapabilities {
         })
         .unwrap_or(false);
     super::RendererCapabilities {
-        active_live_backend: "webview-workerw".into(),
+        active_live_backend: "cpu-media-foundation-gdi (webview2-fallback)".into(),
         static_backend: "IDesktopWallpaper".into(),
         gpu_adapter: detect_gpu_adapter_name(),
         libmpv_available: adjacent || in_path,

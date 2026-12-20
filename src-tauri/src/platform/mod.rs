@@ -2,6 +2,11 @@
 pub mod windows;
 #[cfg(windows)]
 pub mod windows_events;
+pub mod cpu_video;
+pub use cpu_video::{
+    compute_fit_rects, compute_frame_interval, is_mf_video_candidate, CpuVideoAttachRequest,
+    CpuVideoDiagnostics, CpuVideoManager, DecodedFrame, PixelRect,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemEvent {
