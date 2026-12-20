@@ -206,15 +206,16 @@ mod win_impl {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect,
-        SetStretchBltMode, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-        HALFTONE, PAINTSTRUCT, SRCCOPY,
+        SetStretchBltMode, StretchDIBits, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DIB_RGB_COLORS, HALFTONE, PAINTSTRUCT, SRCCOPY,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-        GetWindowLongPtrW, PostMessageW, RegisterClassW, SetWindowLongPtrW, TranslateMessage,
-        CREATESTRUCTW, CW_USEDEFAULT, GWLP_USERDATA, MSG, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY,
-        WM_ERASEBKGND, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        GetWindowLongPtrW, PostMessageW, RegisterClassW, SetLayeredWindowAttributes,
+        SetWindowLongPtrW, TranslateMessage, CREATESTRUCTW, CW_USEDEFAULT, GWLP_USERDATA,
+        LWA_ALPHA, MSG, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_PAINT,
+        WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     use super::{
@@ -258,6 +259,7 @@ mod win_impl {
             WM_ERASEBKGND => 1,
             WM_APP_FRAME => {
                 InvalidateRect(hwnd, null(), 0);
+                UpdateWindow(hwnd);
                 0
             }
             WM_PAINT => {
@@ -306,7 +308,7 @@ mod win_impl {
                                 bmiColors: [std::mem::zeroed(); 1],
                             };
                             SetStretchBltMode(hdc, HALFTONE);
-                            StretchDIBits(
+                            let lines = StretchDIBits(
                                 hdc,
                                 dst.x,
                                 dst.y,
@@ -321,6 +323,19 @@ mod win_impl {
                                 DIB_RGB_COLORS,
                                 SRCCOPY,
                             );
+                            if lines <= 0 {
+                                static WARNED: AtomicBool = AtomicBool::new(false);
+                                if !WARNED.swap(true, Ordering::Relaxed) {
+                                    tracing::warn!(
+                                        lines,
+                                        src_w = src.w,
+                                        src_h = src.h,
+                                        dst_w = dst.w,
+                                        dst_h = dst.h,
+                                        "StretchDIBits returned <= 0 while painting CPU live host"
+                                    );
+                                }
+                            }
                             painted = true;
                         }
                     }
@@ -388,8 +403,10 @@ mod win_impl {
                     });
                     let ctx_ptr = Box::into_raw(ctx);
                     let title_w = to_wide("Vistara CPU Live Host");
+                    // Windows 11 24H2+ gives Progman WS_EX_NOREDIRECTIONBITMAP, so child
+                    // GDI windows need WS_EX_LAYERED to receive a redirection surface.
                     let hwnd = CreateWindowExW(
-                        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
                         class_w.as_ptr(),
                         title_w.as_ptr(),
                         WS_POPUP,
@@ -409,6 +426,7 @@ mod win_impl {
                         )));
                         return;
                     }
+                    let _ = SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
 
                     if let Err(err) =
                         win_plat::attach_window_to_desktop(hwnd as isize, x, y, width, height)
@@ -417,6 +435,7 @@ mod win_impl {
                         let _ = tx.send(Err(err));
                         return;
                     }
+                    let _ = SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
 
                     let _ = tx.send(Ok(hwnd as isize));
 
