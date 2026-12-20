@@ -354,6 +354,7 @@ impl FitMode {
 pub struct WallpaperEngine {
     pub inner: Arc<Mutex<EngineInner>>,
     host_op_lock: Mutex<()>,
+    pub d3d11_video: platform::D3D11VideoManager,
     pub cpu_video: platform::CpuVideoManager,
 }
 
@@ -657,6 +658,7 @@ impl WallpaperEngine {
         Self {
             inner: Arc::new(Mutex::new(EngineInner::new(db))),
             host_op_lock: Mutex::new(()),
+            d3d11_video: platform::D3D11VideoManager::new(),
             cpu_video: platform::CpuVideoManager::new(),
         }
     }
@@ -852,44 +854,101 @@ impl WallpaperEngine {
         if payload.renderer == "video" {
             if let Some(path) = payload.media_url.as_deref().map(Path::new) {
                 if path.is_file() && platform::is_mf_video_candidate(path) {
-                    let inner_weak = Arc::downgrade(&self.inner);
                     let req_w = payload.target_width.unwrap_or(monitor.width);
                     let req_h = payload.target_height.unwrap_or(monitor.height);
                     let req_fps = payload.fps;
-                    let diag = Arc::new(move |d: platform::CpuVideoDiagnostics| {
-                        let Some(inner) = inner_weak.upgrade() else {
-                            return;
-                        };
-                        if let Ok(mut guard) = inner.lock() {
-                            if let Some(err) = d.last_error.as_ref() {
-                                guard.last_lifecycle_error = Some(err.clone());
-                            }
-                            let report = LiveHostDiagnostics {
-                                monitor_id: d.monitor_id,
-                                wallpaper_id: d.wallpaper_id,
-                                apply_status: if d.last_error.is_some() {
-                                    "failed".into()
-                                } else {
-                                    "running".into()
-                                },
-                                hwnd: Some(d.hwnd),
-                                attached: d.hwnd != 0,
-                                requested_width: req_w,
-                                requested_height: req_h,
-                                actual_width: d.actual_width,
-                                actual_height: d.actual_height,
-                                requested_fps: req_fps,
-                                actual_fps: d.actual_fps,
-                                renderer: "cpu-media-foundation".into(),
-                                video_state: d.video_state,
-                                last_error: d.last_error,
-                                updated_at: chrono::Utc::now().timestamp(),
+                    let make_diag = |renderer_name: &'static str| {
+                        let inner_weak = Arc::downgrade(&self.inner);
+                        Arc::new(move |d: platform::CpuVideoDiagnostics| {
+                            let Some(inner) = inner_weak.upgrade() else {
+                                return;
                             };
-                            guard
-                                .host_diagnostics
-                                .insert(report.monitor_id.clone(), report);
-                        };
-                    });
+                            if let Ok(mut guard) = inner.lock() {
+                                if let Some(err) = d.last_error.as_ref() {
+                                    guard.last_lifecycle_error = Some(err.clone());
+                                }
+                                let report = LiveHostDiagnostics {
+                                    monitor_id: d.monitor_id,
+                                    wallpaper_id: d.wallpaper_id,
+                                    apply_status: if d.last_error.is_some() {
+                                        "failed".into()
+                                    } else {
+                                        "running".into()
+                                    },
+                                    hwnd: Some(d.hwnd),
+                                    attached: d.hwnd != 0,
+                                    requested_width: req_w,
+                                    requested_height: req_h,
+                                    actual_width: d.actual_width,
+                                    actual_height: d.actual_height,
+                                    requested_fps: req_fps,
+                                    actual_fps: d.actual_fps,
+                                    renderer: renderer_name.into(),
+                                    video_state: d.video_state,
+                                    last_error: d.last_error,
+                                    updated_at: chrono::Utc::now().timestamp(),
+                                };
+                                guard
+                                    .host_diagnostics
+                                    .insert(report.monitor_id.clone(), report);
+                            };
+                        })
+                    };
+                    let d3d11_req = platform::D3D11VideoAttachRequest {
+                        monitor_id: &monitor.id,
+                        wallpaper_id: &payload.wallpaper_id,
+                        path,
+                        x: monitor.x,
+                        y: monitor.y,
+                        width: monitor.width,
+                        height: monitor.height,
+                        fit_mode: FitMode::parse(&payload.fit_mode),
+                        paused: payload.paused,
+                        target_fps: payload.fps,
+                        on_diag: make_diag("d3d11-media-foundation"),
+                    };
+                    match self.d3d11_video.attach_or_update(d3d11_req) {
+                        Ok(hwnd) => {
+                            self.cpu_video.remove_host(&monitor.id);
+                            if let Some(win) = app.get_webview_window(&label) {
+                                let _ = win.destroy();
+                            }
+                            if let Ok(mut guard) = self.inner.lock() {
+                                guard.attached_hwnds.insert(monitor.id.clone(), hwnd);
+                                let initial = LiveHostDiagnostics {
+                                    monitor_id: monitor.id.clone(),
+                                    wallpaper_id: payload.wallpaper_id.clone(),
+                                    apply_status: "attached".into(),
+                                    hwnd: Some(hwnd),
+                                    attached: hwnd != 0,
+                                    requested_width: req_w,
+                                    requested_height: req_h,
+                                    actual_width: monitor.width,
+                                    actual_height: monitor.height,
+                                    requested_fps: req_fps,
+                                    actual_fps: 0.0,
+                                    renderer: "d3d11-media-foundation".into(),
+                                    video_state: if payload.paused {
+                                        "paused".into()
+                                    } else {
+                                        "loading".into()
+                                    },
+                                    last_error: None,
+                                    updated_at: chrono::Utc::now().timestamp(),
+                                };
+                                guard
+                                    .host_diagnostics
+                                    .insert(monitor.id.clone(), initial);
+                            }
+                            return Ok(());
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "D3D11 Media Foundation failed ({err}); falling back to CPU-GDI"
+                            );
+                        }
+                    }
+
                     let attach_req = platform::CpuVideoAttachRequest {
                         monitor_id: &monitor.id,
                         wallpaper_id: &payload.wallpaper_id,
@@ -901,10 +960,11 @@ impl WallpaperEngine {
                         fit_mode: FitMode::parse(&payload.fit_mode),
                         paused: payload.paused,
                         target_fps: payload.fps,
-                        on_diag: diag,
+                        on_diag: make_diag("cpu-media-foundation"),
                     };
                     match self.cpu_video.attach_or_update(attach_req) {
                         Ok(hwnd) => {
+                            self.d3d11_video.remove_host(&monitor.id);
                             // Destroy any prior WebView2 window only after the CPU host succeeds.
                             if let Some(win) = app.get_webview_window(&label) {
                                 let _ = win.destroy();
@@ -947,6 +1007,7 @@ impl WallpaperEngine {
                 }
             }
         }
+        self.d3d11_video.remove_host(&monitor.id);
         self.cpu_video.remove_host(&monitor.id);
 
         if let Some(win) = app.get_webview_window(&label) {
@@ -1117,6 +1178,7 @@ impl WallpaperEngine {
                 .collect::<Vec<_>>()
         };
         for (id, payload) in payloads {
+            self.d3d11_video.update_monitor(&id, FitMode::parse(&payload.fit_mode), payload.paused, payload.fps);
             self.cpu_video.update_monitor(&id, FitMode::parse(&payload.fit_mode), payload.paused, payload.fps);
             if let Some(win) = app.get_webview_window(&format!("vistara-live-{id}")) {
                 let _ = win.emit("live://update", &payload);
@@ -1135,6 +1197,7 @@ impl WallpaperEngine {
             guard.live_payloads.remove(monitor_id);
             guard.attached_hwnds.remove(monitor_id)
         };
+        self.d3d11_video.remove_host(monitor_id);
         self.cpu_video.remove_host(monitor_id);
         if let Some(hwnd) = hwnd_opt {
             platform::detach_live_hwnd(hwnd);
@@ -1163,6 +1226,7 @@ impl WallpaperEngine {
                 ids,
             )
         };
+        self.d3d11_video.remove_all();
         self.cpu_video.remove_all();
         for &hwnd in &hwnds {
             platform::detach_live_hwnd(hwnd);
@@ -1249,6 +1313,7 @@ impl WallpaperEngine {
         };
 
         for (monitor_id, payload) in payloads {
+            self.d3d11_video.update_monitor(&monitor_id, FitMode::parse(&payload.fit_mode), payload.paused, payload.fps);
             self.cpu_video.update_monitor(&monitor_id, FitMode::parse(&payload.fit_mode), payload.paused, payload.fps);
             let label = format!("vistara-live-{monitor_id}");
             if let Some(win) = app.get_webview_window(&label) {
@@ -1283,6 +1348,7 @@ impl WallpaperEngine {
         if let Some(win) = win {
             let _ = win.emit("live://update", &payload);
         }
+        self.d3d11_video.update_monitor(monitor_id, FitMode::parse(&payload.fit_mode), payload.paused, payload.fps);
         self.cpu_video.update_monitor(monitor_id, FitMode::parse(&payload.fit_mode), payload.paused, payload.fps);
     }
 
@@ -1341,12 +1407,47 @@ impl WallpaperEngine {
             (stale, active, changed, restart, retry_needed)
         };
         for id in stale {
+            self.d3d11_video.remove_host(&id);
             self.cpu_video.remove_host(&id);
             self.teardown_live_host(app, &id);
         }
         if restart || changed {
             for (monitor, payload) in active {
                 let label = format!("vistara-live-{}", monitor.id);
+                if self.d3d11_video.has_host(&monitor.id) {
+                    let ok = if restart {
+                        match self.d3d11_video.reattach_host(
+                            &monitor.id,
+                            monitor.x,
+                            monitor.y,
+                            monitor.width,
+                            monitor.height,
+                        ) {
+                            Ok(_) => true,
+                            Err(err) => {
+                                tracing::warn!(
+                                    monitor_id = %monitor.id,
+                                    error = %err,
+                                    "D3D11 video host reattach failed; removing for recovery"
+                                );
+                                self.d3d11_video.remove_host(&monitor.id);
+                                false
+                            }
+                        }
+                    } else {
+                        self.d3d11_video.reposition_host(
+                            &monitor.id,
+                            monitor.x,
+                            monitor.y,
+                            monitor.width,
+                            monitor.height,
+                        );
+                        true
+                    };
+                    if ok {
+                        continue;
+                    }
+                }
                 if self.cpu_video.has_host(&monitor.id) {
                     let ok = if restart {
                         match self.cpu_video.reattach_host(
@@ -1363,7 +1464,8 @@ impl WallpaperEngine {
                                     error = %err,
                                     "CPU video host reattach failed; removing for recovery"
                                 );
-                                self.cpu_video.remove_host(&monitor.id);
+                                self.d3d11_video.remove_host(&monitor.id);
+        self.cpu_video.remove_host(&monitor.id);
                                 false
                             }
                         }

@@ -7,6 +7,8 @@ pub use cpu_video::{
     compute_fit_rects, compute_frame_interval, is_mf_video_candidate, CpuVideoAttachRequest,
     CpuVideoDiagnostics, CpuVideoManager, DecodedFrame, PixelRect,
 };
+pub mod d3d11_video;
+pub use d3d11_video::{D3D11VideoAttachRequest, D3D11VideoDiagnostics, D3D11VideoManager};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemEvent {
