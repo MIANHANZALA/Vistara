@@ -1,5 +1,20 @@
 use crate::db::PlaylistRecord;
 
+pub fn schedule_matches_hour(start_hour: u32, end_hour: u32, hour: u32) -> bool {
+    let start = start_hour.min(23);
+    let end = end_hour.min(24);
+    let h = hour.min(23);
+    if start == end {
+        return true;
+    }
+    if start < end {
+        h >= start && h < end
+    } else {
+        // Overnight schedule (e.g. 22 -> 6)
+        h >= start || h < end
+    }
+}
+
 pub fn is_daytime_hour(hour: u32, day_start: u32, night_start: u32) -> bool {
     if day_start < night_start {
         hour >= day_start && hour < night_start
@@ -70,5 +85,16 @@ mod tests {
             pick_next_playlist_item(&pl, None, 22).as_deref(),
             Some("night-1")
         );
+    }
+
+    #[test]
+    fn schedule_handles_midnight_and_overnight() {
+        assert!(schedule_matches_hour(18, 24, 23));
+        assert!(!schedule_matches_hour(18, 24, 17));
+        assert!(schedule_matches_hour(22, 6, 23));
+        assert!(schedule_matches_hour(22, 6, 2));
+        assert!(!schedule_matches_hour(22, 6, 12));
+        assert!(schedule_matches_hour(9, 17, 9));
+        assert!(!schedule_matches_hour(9, 17, 17));
     }
 }

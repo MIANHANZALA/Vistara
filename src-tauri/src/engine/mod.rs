@@ -358,7 +358,28 @@ pub struct WallpaperEngine {
     pub cpu_video: platform::CpuVideoManager,
 }
 
-fn effective_pause(
+/// Returns true when the payload can be faithfully rendered by the native
+/// D3D11/CPU video backends without silently ignoring user-selected features (BUG-02).
+pub fn should_use_native_video(payload: &LiveHostPayload) -> bool {
+    if payload.renderer != "video" {
+        return false;
+    }
+    if !payload.muted && payload.volume > 0.01 {
+        return false;
+    }
+    if payload.blur_px > 0.5
+        || (payload.brightness - 1.0).abs() > 0.02
+        || (payload.contrast - 1.0).abs() > 0.02
+        || (payload.saturation - 1.0).abs() > 0.02
+        || payload.hue_deg.abs() > 0
+        || payload.overlay_opacity > 0.01
+    {
+        return false;
+    }
+    true
+}
+
+pub fn effective_pause(
     manual_paused: bool,
     auto_pause_reason: Option<&str>,
     monitor_paused: bool,
@@ -851,7 +872,7 @@ impl WallpaperEngine {
             .live_payloads
             .insert(monitor.id.clone(), payload.clone());
 
-        if payload.renderer == "video" {
+        if should_use_native_video(&payload) {
             if let Some(path) = payload.media_url.as_deref().map(Path::new) {
                 if path.is_file() && platform::is_mf_video_candidate(path) {
                     let req_w = payload.target_width.unwrap_or(monitor.width);

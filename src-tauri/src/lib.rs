@@ -26,6 +26,10 @@ use engine::WallpaperEngine;
 
 struct SystemEventsState(Mutex<Option<platform::SystemEventListenerHandle>>);
 
+#[cfg(windows)]
+#[allow(dead_code)]
+struct SingleInstanceState(Option<single_instance::SingleInstance>);
+
 struct AppLifecycleState {
     explicit_quit: AtomicBool,
     main_window_lock: Mutex<()>,
@@ -71,21 +75,135 @@ fn teardown_app(app: &AppHandle) {
     shutdown_system_events(app);
 }
 
+#[cfg(windows)]
+mod single_instance {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
+        INFINITE,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+
+    const MUTEX_NAME: &str = "Local\\VistaraSingleInstanceMutexV1";
+    const EVENT_NAME: &str = "Local\\VistaraActivateWindowEventV1";
+
+    fn wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    pub struct SingleInstance {
+        mutex: HANDLE,
+        event: HANDLE,
+    }
+
+    unsafe impl Send for SingleInstance {}
+    unsafe impl Sync for SingleInstance {}
+
+    impl SingleInstance {
+        pub fn acquire() -> Option<Self> {
+            unsafe {
+                let mname = wide(MUTEX_NAME);
+                let ename = wide(EVENT_NAME);
+                let mutex = CreateMutexW(std::ptr::null(), 0, mname.as_ptr());
+                if mutex.is_null() {
+                    return None;
+                }
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    CloseHandle(mutex);
+                    AllowSetForegroundWindow(ASFW_ANY);
+                    let ev = OpenEventW(EVENT_MODIFY_STATE, 0, ename.as_ptr());
+                    if !ev.is_null() {
+                        SetEvent(ev);
+                        CloseHandle(ev);
+                    }
+                    return None;
+                }
+                let event = CreateEventW(std::ptr::null(), 0, 0, ename.as_ptr());
+                if event.is_null() {
+                    CloseHandle(mutex);
+                    return None;
+                }
+                Some(Self { mutex, event })
+            }
+        }
+
+        pub fn spawn_wake_listener<F: Fn() + Send + 'static>(&self, on_wake: F) {
+            let ev_raw = self.event as usize;
+            std::thread::Builder::new()
+                .name("vistara-single-instance".into())
+                .spawn(move || unsafe {
+                    let ev = ev_raw as HANDLE;
+                    loop {
+                        let rc = WaitForSingleObject(ev, INFINITE);
+                        if rc == 0 {
+                            on_wake();
+                        } else {
+                            break;
+                        }
+                    }
+                })
+                .ok();
+        }
+    }
+
+    impl Drop for SingleInstance {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.event.is_null() {
+                    CloseHandle(self.event);
+                }
+                if !self.mutex.is_null() {
+                    CloseHandle(self.mutex);
+                }
+            }
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     platform::enable_dpi_awareness();
     let root = app_data_root();
     logging::init_logging(&root.join("logs"));
     tracing::info!("Starting Vistara v{}", env!("CARGO_PKG_VERSION"));
+    // BUG-28: Single-instance enforcement on Windows.
+    #[cfg(windows)]
+    let single_instance = match single_instance::SingleInstance::acquire() {
+        Some(guard) => Some(guard),
+        None => {
+            tracing::info!("Another Vistara instance is already running; signaled it to focus.");
+            return;
+        }
+    };
     let start_minimized = std::env::args().any(|arg| arg == "--minimized");
 
     let cache_dir = root.join("cache");
     let _ = std::fs::create_dir_all(&cache_dir);
 
-    let db = Arc::new(
-        Database::open(&root.join("vistara.db"))
-            .unwrap_or_else(|_| Database::open_in_memory().expect("in-memory sqlite failed")),
-    );
+    // BUG-27: Never silently fall back to an in-memory SQLite database.
+    // On failure, back up the corrupt database file and recover cleanly on disk.
+    let db_path = root.join("vistara.db");
+    let db = match Database::open(&db_path) {
+        Ok(db) => Arc::new(db),
+        Err(err) => {
+            let ts = chrono::Utc::now().timestamp();
+            let backup_path = root.join(format!("vistara.db.corrupt-{ts}.bak"));
+            if db_path.exists() {
+                let _ = std::fs::copy(&db_path, &backup_path);
+                let _ = std::fs::remove_file(&db_path);
+            }
+            tracing::error!(
+                error = %err,
+                backup = %backup_path.display(),
+                "Failed to open SQLite database; backed up original file and attempting recovery"
+            );
+            Arc::new(
+                Database::open(&db_path).expect("failed to recover Vistara SQLite database on disk"),
+            )
+        }
+    };
     let config = db
         .load_settings(&cache_dir)
         .unwrap_or_else(|_| config::AppConfig::default_with_dirs(&cache_dir));
@@ -110,6 +228,18 @@ pub fn run() {
             main_window_lock: Mutex::new(()),
         })
         .setup(move |app| {
+            #[cfg(windows)]
+            if let Some(ref si) = single_instance {
+                let wake_app = app.handle().clone();
+                si.spawn_wake_listener(move || {
+                    let app_inner = wake_app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = ensure_main_window(&app_inner);
+                    });
+                });
+            }
+            #[cfg(windows)]
+            app.manage(SingleInstanceState(single_instance));
             if !start_minimized {
                 ensure_main_window(app.handle()).map_err(std::io::Error::other)?;
             }
@@ -189,13 +319,19 @@ pub fn run() {
                         }
                         "toggle_pause" => {
                             let st = app.state::<AppState>();
-                            let next = {
+                            // BUG-10: Tray Resume clears manual pause while preserving
+                            // fullscreen, battery, lock, and sleep protections.
+                            let effective = {
                                 let mut guard = st.engine.inner.lock().expect("engine mutex");
                                 guard.manual_paused = !guard.manual_paused;
-                                guard.manual_paused
+                                engine::effective_pause(
+                                    guard.manual_paused,
+                                    guard.auto_pause_reason.as_deref(),
+                                    false,
+                                )
                             };
-                            st.engine.broadcast_pause(app, next);
-                            let _ = app.emit("engine://pause-changed", next);
+                            st.engine.broadcast_pause(app, effective);
+                            let _ = app.emit("engine://pause-changed", effective);
                         }
                         "quit" => {
                             app.state::<AppLifecycleState>().explicit_quit.store(true, Ordering::SeqCst);
@@ -281,11 +417,11 @@ pub fn run() {
                                         "ac" => !platform::is_on_battery(),
                                         _ => true,
                                     }
-                                    && if s.start_hour <= s.end_hour {
-                                        hour >= s.start_hour && hour < s.end_hour
-                                    } else {
-                                        hour >= s.start_hour || hour < s.end_hour
-                                    }
+                                    && playlists::schedule_matches_hour(
+                                        s.start_hour,
+                                        s.end_hour,
+                                        hour,
+                                    )
                             }) {
                                 if let Ok(mut playlists) = st.db.list_playlists() {
                                     for p in &mut playlists {

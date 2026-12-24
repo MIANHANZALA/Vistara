@@ -191,7 +191,15 @@ pub fn list_monitors(state: State<'_, AppState>) -> Result<Vec<MonitorView>, Str
 }
 
 #[tauri::command]
-pub fn refresh_monitors(state: State<'_, AppState>) -> Result<Vec<MonitorView>, String> {
+pub fn refresh_monitors(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<MonitorView>, String> {
+    // BUG-26: Route manual monitor refresh through the same reconciliation pipeline
+    // used by automatic topology/WorkerW recovery.
+    let _ = state
+        .engine
+        .reconcile_monitors_and_workerw(&app, &state.db);
     let mut guard = state
         .engine
         .inner
@@ -310,6 +318,7 @@ pub fn get_system_metrics(state: State<'_, AppState>) -> Result<SystemMetrics, S
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn start_download(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -318,6 +327,11 @@ pub async fn start_download(
     custom_spec: Option<CustomQualitySpec>,
     target_monitor_id: String,
     auto_apply: bool,
+    fit_mode: Option<FitMode>,
+    volume: Option<f32>,
+    muted: Option<bool>,
+    speed: Option<f32>,
+    mouse_interactive: Option<bool>,
 ) -> Result<String, String> {
     if wallpaper.provider == "local-import"
         || state
@@ -367,7 +381,7 @@ pub async fn start_download(
                 },
                 quality,
                 custom_spec,
-                fit_mode: preserved_fit_mode,
+                fit_mode: fit_mode.unwrap_or(preserved_fit_mode),
                 is_live: rec.kind == "live",
                 live_renderer: if rec.kind == "live" {
                     Some("video".into())
@@ -377,10 +391,10 @@ pub async fn start_download(
                 shader_preset: None,
                 file_path: Some(rec.file_path),
                 image_url: None,
-                volume: Some(cfg.volume),
-                muted: Some(cfg.muted),
-                speed: Some(1.0),
-                mouse_interactive: Some(true),
+                volume: Some(volume.unwrap_or(cfg.volume)),
+                muted: Some(muted.unwrap_or(cfg.muted)),
+                speed: Some(speed.unwrap_or(1.0)),
+                mouse_interactive: Some(mouse_interactive.unwrap_or(true)),
             };
             state
                 .engine
@@ -410,14 +424,14 @@ pub async fn start_download(
                 },
                 quality,
                 custom_spec,
-                fit_mode: FitMode::Fill,
+                fit_mode: fit_mode.unwrap_or(FitMode::Fill),
                 is_live: true,
                 live_renderer: wallpaper.live_renderer.clone(),
                 shader_preset: wallpaper.shader_preset.clone(),
                 file_path: None,
                 image_url: Some(wallpaper.image_url.clone()),
-                volume: Some(cfg.volume),
-                muted: Some(cfg.muted),
+                volume: Some(volume.unwrap_or(cfg.volume)),
+                muted: Some(muted.unwrap_or(cfg.muted)),
                 speed: Some(1.0),
                 mouse_interactive: Some(true),
             };
