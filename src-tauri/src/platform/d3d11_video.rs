@@ -1,5 +1,15 @@
 #[cfg(any(test, not(windows)))]
 use std::path::Path;
+#[cfg(any(test, windows))]
+use std::path::PathBuf;
+
+fn make_stream_key(path: &std::path::Path, playback_speed: f32) -> PathBuf {
+    PathBuf::from(format!(
+        "{}@{}x",
+        path.display(),
+        (playback_speed.clamp(0.25, 4.0) * 100.0).round() as u32
+    ))
+}
 
 #[cfg(not(windows))]
 use crate::error::VistaraResult;
@@ -85,8 +95,8 @@ mod win_impl {
     };
 
     use super::{
-        compute_fit_rects, compute_frame_interval, normalize_mf_path, should_evict_dead_stream,
-        DiagCallback,
+        compute_fit_rects, compute_frame_interval, make_stream_key, normalize_mf_path,
+        should_evict_dead_stream, DiagCallback,
     };
     use crate::error::{VistaraError, VistaraResult};
     use crate::platform::cpu_video::unsubscribe_matching;
@@ -1424,11 +1434,7 @@ float4 PSMain(VSOut i) : SV_Target {
             req: super::D3D11VideoAttachRequest<'_>,
         ) -> VistaraResult<isize> {
             let path = std::fs::canonicalize(req.path).unwrap_or_else(|_| req.path.to_path_buf());
-            let stream_key = PathBuf::from(format!(
-                "{}@{}x",
-                path.display(),
-                (req.playback_speed.clamp(0.25, 4.0) * 100.0).round() as u32
-            ));
+            let stream_key = make_stream_key(&path, req.playback_speed);
             let mut inner = self
                 .inner
                 .lock()
@@ -1504,6 +1510,7 @@ float4 PSMain(VSOut i) : SV_Target {
                         &ctx,
                         &mut inner_ref.streams,
                         stream_key,
+                        path.clone(),
                         StreamSub {
                             generation: req.generation,
                             monitor_id: req.monitor_id.to_string(),
@@ -1543,6 +1550,7 @@ float4 PSMain(VSOut i) : SV_Target {
                     &ctx,
                     &mut inner.streams,
                     stream_key.clone(),
+                    path.clone(),
                     StreamSub {
                         generation: req.generation,
                         monitor_id: req.monitor_id.to_string(),
@@ -1586,6 +1594,7 @@ float4 PSMain(VSOut i) : SV_Target {
             ctx: &Arc<SharedD3D11Context>,
             streams: &mut HashMap<PathBuf, Arc<SharedD3D11DecodeStream>>,
             key: PathBuf,
+            source_path: PathBuf,
             sub: StreamSub,
         ) -> VistaraResult<()> {
             // BUG-07: evict dead/exited decoder streams before reusing.
@@ -1607,7 +1616,7 @@ float4 PSMain(VSOut i) : SV_Target {
                 return Ok(());
             }
             let stream = Arc::new(
-                SharedD3D11DecodeStream::spawn(Arc::clone(ctx), key.clone(), sub)
+                SharedD3D11DecodeStream::spawn(Arc::clone(ctx), source_path, sub)
                     .map_err(VistaraError::Platform)?,
             );
             streams.insert(key, stream);
@@ -1948,6 +1957,18 @@ mod tests {
     fn exited_decoder_stream_is_never_reused() {
         assert!(should_evict_dead_stream(false));
         assert!(!should_evict_dead_stream(true));
+    }
+
+    #[test]
+    fn stream_key_tracks_playback_speed_without_becoming_source_path() {
+        let source_path = Path::new(r"C:\media\video.mp4");
+        let normal_speed = make_stream_key(source_path, 1.0);
+        let same_speed = make_stream_key(source_path, 1.0);
+        let double_speed = make_stream_key(source_path, 2.0);
+
+        assert_ne!(normal_speed, source_path);
+        assert_eq!(normal_speed, same_speed);
+        assert_ne!(normal_speed, double_speed);
     }
 
     #[cfg(windows)]
