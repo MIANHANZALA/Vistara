@@ -905,6 +905,8 @@ impl WallpaperEngine {
                         fit_mode: FitMode::parse(&payload.fit_mode),
                         paused: payload.paused,
                         target_fps: payload.fps,
+                        playback_speed: 1.0,
+                        generation: 0,
                         on_diag: make_diag("d3d11-media-foundation"),
                     };
                     match self.d3d11_video.attach_or_update(d3d11_req) {
@@ -960,6 +962,8 @@ impl WallpaperEngine {
                         fit_mode: FitMode::parse(&payload.fit_mode),
                         paused: payload.paused,
                         target_fps: payload.fps,
+                        playback_speed: 1.0,
+                        generation: 0,
                         on_diag: make_diag("cpu-media-foundation"),
                     };
                     match self.cpu_video.attach_or_update(attach_req) {

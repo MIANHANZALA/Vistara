@@ -55,8 +55,9 @@ mod win_impl {
         DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
-        IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISwapChain1, DXGI_PRESENT,
-        DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+        CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGIFactory6,
+        IDXGISwapChain1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+        DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
         DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
     };
     use windows::Win32::Media::MediaFoundation::{
@@ -64,6 +65,7 @@ mod win_impl {
         MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateMediaType,
         MFCreateSourceReaderFromURL, MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_NV12,
         MFSTARTUP_NOSOCKET, MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+        MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX,
         MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READERF_ENDOFSTREAM,
         MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
         MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_VERSION,
@@ -87,7 +89,8 @@ mod win_impl {
 
     const NV12_HLSL: &str = r#"
 cbuffer FitParams : register(b0) {
-    float4 uvRect; // x = u0, y = v0, z = uScale, w = vScale
+    float4 uvRect;      // x = u0, y = v0, z = uScale, w = vScale
+    float4 colorParams; // x = matrix (0=BT.709, 1=BT.601, 2=BT.2020), y = range (0=limited, 1=full)
 };
 
 struct VSOut {
@@ -109,13 +112,30 @@ Texture2D<float2> texUV : register(t1);
 SamplerState      samp  : register(s0);
 
 float4 PSMain(VSOut i) : SV_Target {
-    float y = (texY.Sample(samp, i.uv) - 16.0 / 255.0) * (255.0 / 219.0);
-    float2 uv = (texUV.Sample(samp, i.uv) - 128.0 / 255.0) * (255.0 / 224.0);
-    // BT.709 limited-range NV12 -> RGB
-    float r = y + 1.5748 * uv.y;
-    float g = y - 0.187324 * uv.x - 0.468124 * uv.y;
-    float b = y + 1.8556 * uv.x;
-    return float4(saturate(float3(r, g, b)), 1.0);
+    float rawY = texY.Sample(samp, i.uv);
+    float2 rawUV = texUV.Sample(samp, i.uv);
+    bool fullRange = colorParams.y > 0.5;
+    float y = fullRange ? rawY : (rawY - 16.0 / 255.0) * (255.0 / 219.0);
+    float2 uv = fullRange ? (rawUV - 0.5) : (rawUV - 128.0 / 255.0) * (255.0 / 224.0);
+
+    float3 rgb;
+    if (colorParams.x > 1.5) {
+        // BT.2020 SDR
+        rgb.r = y + 1.4746 * uv.y;
+        rgb.g = y - 0.16455 * uv.x - 0.57135 * uv.y;
+        rgb.b = y + 1.8814 * uv.x;
+    } else if (colorParams.x > 0.5) {
+        // BT.601
+        rgb.r = y + 1.4020 * uv.y;
+        rgb.g = y - 0.344136 * uv.x - 0.714136 * uv.y;
+        rgb.b = y + 1.7720 * uv.x;
+    } else {
+        // BT.709 (default)
+        rgb.r = y + 1.5748 * uv.y;
+        rgb.g = y - 0.187324 * uv.x - 0.468124 * uv.y;
+        rgb.b = y + 1.8556 * uv.x;
+    }
+    return float4(saturate(rgb), 1.0);
 }
 "#;
 
@@ -123,6 +143,56 @@ float4 PSMain(VSOut i) : SV_Target {
     #[derive(Clone, Copy)]
     struct FitParams {
         uv_rect: [f32; 4],
+        color_params: [f32; 4],
+    }
+
+    pub(crate) fn is_dxgi_device_lost_error(msg: &str) -> bool {
+        let lower = msg.to_ascii_lowercase();
+        lower.contains("0x887a0005")
+            || lower.contains("0x887a0007")
+            || lower.contains("device_removed")
+            || lower.contains("device_reset")
+    }
+
+    pub(crate) fn resolve_color_params(
+        yuv_matrix: u32,
+        nominal_range: u32,
+        transfer_fn: u32,
+    ) -> Result<[f32; 4], String> {
+        // MFVideoTransFunc_2084 (PQ) = 16, MFVideoTransFunc_HLG = 18
+        if transfer_fn == 16 || transfer_fn == 18 {
+            return Err(format!(
+                "Unsupported HDR transfer function ({transfer_fn}); falling back from NV12 SDR shader"
+            ));
+        }
+        // MFVideoTransferMatrix_BT709 = 1, BT601 = 2, SMPTE240M = 3, BT2020_10 = 4, BT2020_12 = 5
+        let matrix = match yuv_matrix {
+            2 | 3 => 1.0, // BT.601
+            4 | 5 => 2.0, // BT.2020
+            _ => 0.0,     // BT.709 default
+        };
+        // MFNominalRange_0_255 (full) = 1, MFNominalRange_16_235 (limited) = 2
+        let range = if nominal_range == 1 { 1.0 } else { 0.0 };
+        Ok([matrix, range, 0.0, 0.0])
+    }
+
+    unsafe fn select_preferred_hardware_adapter() -> Option<IDXGIAdapter> {
+        let factory: IDXGIFactory6 = CreateDXGIFactory1().ok()?;
+        let adapter = factory
+            .EnumAdapterByGpuPreference::<IDXGIAdapter>(0, DXGI_GPU_PREFERENCE_MINIMUM_POWER)
+            .ok()?;
+        let desc = adapter.GetDesc().ok()?;
+        if (desc.VendorId == 0x1414 && desc.DeviceId == 0x008C)
+            || (factory
+                .EnumAdapters1(0)
+                .ok()
+                .and_then(|a| a.GetDesc1().ok())
+                .map(|d| d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0)
+                .unwrap_or(false))
+        {
+            return None;
+        }
+        Some(adapter)
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -199,9 +269,15 @@ float4 PSMain(VSOut i) : SV_Target {
                 let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
                 let mut device: Option<ID3D11Device> = None;
                 let mut context: Option<ID3D11DeviceContext> = None;
+                let preferred = select_preferred_hardware_adapter();
+                let driver_type = if preferred.is_some() {
+                    windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN
+                } else {
+                    D3D_DRIVER_TYPE_HARDWARE
+                };
                 D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_HARDWARE,
+                    preferred.as_ref(),
+                    driver_type,
                     None,
                     flags,
                     Some(&feature_levels),
@@ -394,11 +470,13 @@ float4 PSMain(VSOut i) : SV_Target {
         }
 
         fn trim(&self) {
-            unsafe {
-                self.context.ClearState();
-                self.context.Flush();
-                if let Ok(dxgi3) = self.device.cast::<IDXGIDevice3>() {
-                    dxgi3.Trim();
+            if let Ok(_guard) = self.draw_lock.lock() {
+                unsafe {
+                    self.context.ClearState();
+                    self.context.Flush();
+                    if let Ok(dxgi3) = self.device.cast::<IDXGIDevice3>() {
+                        dxgi3.Trim();
+                    }
                 }
             }
         }
@@ -520,6 +598,7 @@ float4 PSMain(VSOut i) : SV_Target {
             src_w: u32,
             src_h: u32,
             fit_mode: FitMode,
+            color_params: [f32; 4],
         ) -> Result<(), String> {
             let dst_w = self.width;
             let dst_h = self.height;
@@ -535,6 +614,7 @@ float4 PSMain(VSOut i) : SV_Target {
                     src_r.w as f32 / tex_w,
                     src_r.h as f32 / tex_h,
                 ],
+                color_params,
             };
 
             let _draw_guard = self
@@ -584,6 +664,7 @@ float4 PSMain(VSOut i) : SV_Target {
                 let cbs = [Some(self.ctx.fit_cb.clone())];
                 ctx.VSSetConstantBuffers(0, Some(&cbs));
                 ctx.PSSetShader(&self.ctx.ps, None);
+                ctx.PSSetConstantBuffers(0, Some(&cbs));
                 let srvs = [Some(surface.srv_y.clone()), Some(surface.srv_uv.clone())];
                 ctx.PSSetShaderResources(0, Some(&srvs));
                 let samps = [Some(self.ctx.sampler.clone())];
@@ -603,7 +684,8 @@ float4 PSMain(VSOut i) : SV_Target {
         }
 
         fn release_resources(&mut self) {
-            self.ctx.trim();
+            // BUG-06: Do not call ctx.trim() unconditionally when releasing a single monitor;
+            // D3D11VideoManager trims only when all monitors are paused or removed.
         }
     }
 
@@ -711,6 +793,7 @@ float4 PSMain(VSOut i) : SV_Target {
     }
 
     struct StreamSub {
+        generation: u64,
         monitor_id: String,
         wallpaper_id: String,
         hwnd: isize,
@@ -718,11 +801,14 @@ float4 PSMain(VSOut i) : SV_Target {
         fit_mode: FitMode,
         paused: bool,
         target_fps: u32,
+        playback_speed: f32,
+        last_presented: Instant,
         on_diag: DiagCallback,
     }
 
     struct StreamControl {
         stop: AtomicBool,
+        alive: AtomicBool,
         subs: Mutex<Vec<StreamSub>>,
         wake: Condvar,
     }
@@ -740,6 +826,7 @@ float4 PSMain(VSOut i) : SV_Target {
         ) -> Result<Self, String> {
             let control = Arc::new(StreamControl {
                 stop: AtomicBool::new(false),
+                alive: AtomicBool::new(true),
                 subs: Mutex::new(vec![first_sub]),
                 wake: Condvar::new(),
             });
@@ -750,23 +837,29 @@ float4 PSMain(VSOut i) : SV_Target {
                 .spawn(move || run_decode_thread(ctx, &path, &ctrl_thread, ready_tx))
                 .map_err(|e| format!("spawn d3d11 decode thread: {e}"))?;
 
-            match ready_rx.recv_timeout(Duration::from_secs(3)) {
+            match ready_rx.recv_timeout(Duration::from_secs(4)) {
                 Ok(Ok(())) => Ok(Self {
                     control,
                     thread: Mutex::new(Some(handle)),
                 }),
                 Ok(Err(err)) => {
                     control.stop.store(true, Ordering::SeqCst);
+                    control.alive.store(false, Ordering::Release);
                     control.wake.notify_all();
                     let _ = handle.join();
                     Err(err)
                 }
                 Err(_) => {
                     control.stop.store(true, Ordering::SeqCst);
+                    control.alive.store(false, Ordering::Release);
                     control.wake.notify_all();
                     Err("D3D11 hardware decoder initialization timed out".into())
                 }
             }
+        }
+
+        fn is_alive(&self) -> bool {
+            self.control.alive.load(Ordering::Acquire) && !self.control.stop.load(Ordering::Acquire)
         }
 
         fn signal_stop(&self) {
@@ -801,6 +894,7 @@ float4 PSMain(VSOut i) : SV_Target {
                         (
                             Arc::clone(&s.on_diag),
                             super::D3D11VideoDiagnostics {
+                                generation: s.generation,
                                 monitor_id: s.monitor_id.clone(),
                                 wallpaper_id: s.wallpaper_id.clone(),
                                 hwnd: s.hwnd,
@@ -832,6 +926,7 @@ float4 PSMain(VSOut i) : SV_Target {
             if !mf_started {
                 let msg = "MFStartup failed";
                 let _ = ready_tx.try_send(Err(msg.into()));
+                ctrl.alive.store(false, Ordering::Release);
                 emit_diag_to_subs(ctrl, 0, 0, 0.0, "error", Some(msg));
                 if com_ok {
                     CoUninitialize();
@@ -851,6 +946,7 @@ float4 PSMain(VSOut i) : SV_Target {
                 );
                 emit_diag_to_subs(ctrl, 0, 0, 0.0, "error", Some(&err));
             }
+            ctrl.alive.store(false, Ordering::Release);
 
             let _ = MFShutdown();
             if com_ok {
@@ -862,7 +958,7 @@ float4 PSMain(VSOut i) : SV_Target {
     unsafe fn open_hw_source_reader(
         ctx: &SharedD3D11Context,
         path: &Path,
-    ) -> Result<(IMFSourceReader, u32, u32, String), String> {
+    ) -> Result<(IMFSourceReader, u32, u32, [f32; 4], String), String> {
         let mut attrs: Option<IMFAttributes> = None;
         MFCreateAttributes(&mut attrs, 3).map_err(|e| format!("MFCreateAttributes: {e}"))?;
         let attrs = attrs.ok_or("MFCreateAttributes returned null")?;
@@ -909,7 +1005,11 @@ float4 PSMain(VSOut i) : SV_Target {
         if width == 0 || height == 0 {
             return Err("Hardware decoder reported zero dimensions".into());
         }
-        Ok((reader, width, height, mf_path))
+        let yuv_matrix = actual_type.GetUINT32(&MF_MT_YUV_MATRIX).unwrap_or(1);
+        let nominal_range = actual_type.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).unwrap_or(2);
+        let transfer_fn = actual_type.GetUINT32(&MF_MT_TRANSFER_FUNCTION).unwrap_or(0);
+        let color_params = resolve_color_params(yuv_matrix, nominal_range, transfer_fn)?;
+        Ok((reader, width, height, color_params, mf_path))
     }
 
     unsafe fn get_dxgi_texture(dxgi_buf: &IMFDXGIBuffer) -> Result<ID3D11Texture2D, String> {
@@ -929,12 +1029,20 @@ float4 PSMain(VSOut i) : SV_Target {
         ctrl: &StreamControl,
         ready_tx: &mut Option<mpsc::SyncSender<Result<(), String>>>,
     ) -> Result<(), String> {
-        let (reader, width, height, mf_path) = open_hw_source_reader(ctx, path)?;
-        if let Some(tx) = ready_tx.take() {
-            let _ = tx.try_send(Ok(()));
+        let (reader, width, height, color_params, mf_path) = open_hw_source_reader(ctx, path)?;
+        let start_all_paused = ctrl
+            .subs
+            .lock()
+            .map(|subs| subs.iter().all(|s| s.paused))
+            .unwrap_or(false);
+        if start_all_paused {
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.try_send(Ok(()));
+            }
         }
         let mut shared_nv12: Option<SharedNv12Surface> = None;
-        let mut last_present = Instant::now() - Duration::from_secs(1);
+        let mut clock = crate::platform::cpu_video::PlaybackClock::new(0, 1.0, false);
+        let mut clock_initialized = false;
         let mut last_diag = Instant::now() - Duration::from_secs(5);
         let mut fps_window_start = Instant::now();
         let mut fps_frames = 0u32;
@@ -946,23 +1054,25 @@ float4 PSMain(VSOut i) : SV_Target {
                 break;
             }
 
-            let target_fps = {
+            let active_speed = {
                 let mut guard = ctrl.subs.lock().map_err(|_| "stream mutex poisoned")?;
                 loop {
                     if ctrl.stop.load(Ordering::SeqCst) || guard.is_empty() {
                         return Ok(());
                     }
-                    let max_fps = guard
+                    let speed_opt = guard
                         .iter()
                         .filter(|s| !s.paused)
-                        .map(|s| s.target_fps.clamp(15, 144))
-                        .max();
-                    if let Some(fps) = max_fps {
-                        break fps;
+                        .map(|s| s.playback_speed.clamp(0.25, 4.0))
+                        .next();
+                    if let Some(spd) = speed_opt {
+                        break spd;
                     }
                     drop(guard);
+                    clock.set_paused(true);
                     shared_nv12 = None;
-                    ctx.trim();
+                    // BUG-06: Only release stream-local surface here; never call ctx.trim()
+                    // while other streams may still be actively rendering on another monitor.
                     emit_diag_to_subs(ctrl, width, height, 0.0, "paused", None);
                     guard = ctrl.subs.lock().map_err(|_| "stream mutex poisoned")?;
                     if !ctrl.stop.load(Ordering::SeqCst)
@@ -976,9 +1086,13 @@ float4 PSMain(VSOut i) : SV_Target {
                     }
                 }
             };
+            clock.set_paused(false);
+            if (clock.playback_speed - active_speed).abs() > 0.001 {
+                clock.set_speed(active_speed);
+            }
 
-            let interval = compute_frame_interval(target_fps);
             let mut stream_flags = 0u32;
+            let mut timestamp_100ns = 0i64;
             let mut sample: Option<IMFSample> = None;
             reader
                 .ReadSample(
@@ -986,7 +1100,7 @@ float4 PSMain(VSOut i) : SV_Target {
                     0,
                     None,
                     Some(&mut stream_flags),
-                    None,
+                    Some(&mut timestamp_100ns),
                     Some(&mut sample),
                 )
                 .map_err(|e| format!("ReadSample: {e}"))?;
@@ -996,6 +1110,8 @@ float4 PSMain(VSOut i) : SV_Target {
                 reader
                     .SetCurrentPosition(&GUID::zeroed(), &zero)
                     .map_err(|e| format!("SetCurrentPosition(loop): {e}"))?;
+                clock.reset(0);
+                clock_initialized = false;
                 continue;
             }
 
@@ -1003,17 +1119,46 @@ float4 PSMain(VSOut i) : SV_Target {
                 continue;
             };
 
-            let now = Instant::now();
-            let elapsed = now.duration_since(last_present);
-            if elapsed < interval {
-                let sleep_for = interval.saturating_sub(elapsed);
-                if sleep_for > Duration::from_millis(2) {
-                    thread::sleep(sleep_for);
-                } else {
-                    continue;
+            // BUG-01: Pace by media PTS vs monotonic clock, decoupled from per-monitor FPS caps.
+            if !clock_initialized {
+                clock.reset(timestamp_100ns.max(0));
+                clock_initialized = true;
+            } else {
+                let delta_100ns = timestamp_100ns.saturating_sub(clock.media_pts_100ns());
+                if delta_100ns > 20_000 {
+                    let wait_secs =
+                        (delta_100ns as f64 / 10_000_000.0 / f64::from(clock.playback_speed))
+                            .min(0.25);
+                    if wait_secs > 0.002 {
+                        thread::sleep(Duration::from_secs_f64(wait_secs));
+                    }
+                } else if delta_100ns < -1_000_000 {
+                    clock.reset(timestamp_100ns.max(0));
                 }
             }
-            last_present = Instant::now();
+
+            // BUG-23: Check independent per-monitor FPS presentation readiness.
+            let now = Instant::now();
+            let targets: Vec<(Arc<Mutex<D3D11Presenter>>, FitMode)> = ctrl
+                .subs
+                .lock()
+                .map(|mut subs| {
+                    subs.iter_mut()
+                        .filter(|s| {
+                            !s.paused
+                                && now.duration_since(s.last_presented)
+                                    >= compute_frame_interval(s.target_fps)
+                        })
+                        .map(|s| {
+                            s.last_presented = now;
+                            (Arc::clone(&s.presenter), s.fit_mode)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if targets.is_empty() && reported_first_frame {
+                continue;
+            }
 
             // Zero-copy extraction: never call ConvertToContiguousBuffer().
             let buffer = sample
@@ -1034,28 +1179,43 @@ float4 PSMain(VSOut i) : SV_Target {
                 None => true,
             };
             if need_new {
-                shared_nv12 = Some(ctx.create_shared_nv12_surface(src_desc.Width, src_desc.Height)?);
+                let created = ctx.create_shared_nv12_surface(src_desc.Width, src_desc.Height);
+                if let Err(ref err) = created {
+                    if is_dxgi_device_lost_error(err) {
+                        return Err(format!("DXGI device lost during CreateTexture2D: {err}"));
+                    }
+                }
+                shared_nv12 = Some(created?);
             }
             let surface = shared_nv12.as_ref().expect("shared nv12 surface initialized");
             ctx.context
                 .CopySubresourceRegion(&surface.texture, 0, 0, 0, 0, &texture, subresource, None);
 
-            let targets: Vec<(Arc<Mutex<D3D11Presenter>>, FitMode)> = ctrl
-                .subs
-                .lock()
-                .map(|subs| {
-                    subs.iter()
-                        .filter(|s| !s.paused)
-                        .map(|s| (Arc::clone(&s.presenter), s.fit_mode))
-                        .collect()
-                })
-                .unwrap_or_default();
-
+            let mut any_presented = false;
+            let mut fatal_present_err: Option<String> = None;
             for (presenter, fit_mode) in targets {
                 if let Ok(mut p) = presenter.lock() {
-                    if let Err(err) = p.present_nv12_srv(surface, width, height, fit_mode) {
-                        tracing::warn!(error = %err, "D3D11 present_nv12_srv failed");
+                    match p.present_nv12_srv(surface, width, height, fit_mode, color_params) {
+                        Ok(()) => any_presented = true,
+                        Err(err) => {
+                            if is_dxgi_device_lost_error(&err) {
+                                fatal_present_err = Some(err);
+                                break;
+                            }
+                            tracing::warn!(error = %err, "D3D11 present_nv12_srv failed");
+                            if fatal_present_err.is_none() && !reported_first_frame {
+                                fatal_present_err = Some(err);
+                            }
+                        }
                     }
+                }
+            }
+            if let Some(err) = fatal_present_err {
+                return Err(err);
+            }
+            if any_presented {
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.try_send(Ok(()));
                 }
             }
 
@@ -1073,8 +1233,8 @@ float4 PSMain(VSOut i) : SV_Target {
                         path = %mf_path,
                         width,
                         height,
-                        target_fps,
-                        "D3D11 Media Foundation hardware decode active (NV12 shader)"
+                        speed = active_speed,
+                        "D3D11 Media Foundation hardware decode active (NV12 shader, PTS clock)"
                     );
                 }
                 reported_first_frame = true;
@@ -1143,6 +1303,14 @@ float4 PSMain(VSOut i) : SV_Target {
 
             if !reuse_host {
                 old_entry_to_destroy = inner.monitors.remove(req.monitor_id);
+                // BUG-25: Immediately unsubscribe old stream when replacing an invalid HWND.
+                if let Some(ref old) = old_entry_to_destroy {
+                    Self::unsubscribe_and_maybe_stop(
+                        &mut inner.streams,
+                        &old.stream_key,
+                        req.monitor_id,
+                    );
+                }
             }
 
             let inner_ref = &mut *inner;
@@ -1166,7 +1334,12 @@ float4 PSMain(VSOut i) : SV_Target {
                 let presenter = Arc::clone(&entry.host.presenter);
                 let hwnd = entry.host.hwnd;
 
-                if old_key != stream_key {
+                let existing_alive = inner_ref
+                    .streams
+                    .get(&old_key)
+                    .map(|s| s.is_alive())
+                    .unwrap_or(false);
+                if old_key != stream_key || !existing_alive {
                     Self::unsubscribe_and_maybe_stop(&mut inner_ref.streams, &old_key, req.monitor_id);
                     entry.stream_key = stream_key.clone();
                     Self::subscribe_or_spawn(
@@ -1174,6 +1347,7 @@ float4 PSMain(VSOut i) : SV_Target {
                         &mut inner_ref.streams,
                         stream_key,
                         StreamSub {
+                            generation: req.generation,
                             monitor_id: req.monitor_id.to_string(),
                             wallpaper_id: req.wallpaper_id.to_string(),
                             hwnd,
@@ -1181,6 +1355,8 @@ float4 PSMain(VSOut i) : SV_Target {
                             fit_mode: req.fit_mode,
                             paused: req.paused,
                             target_fps: req.target_fps.clamp(15, 144),
+                            playback_speed: req.playback_speed.clamp(0.25, 4.0),
+                            last_presented: Instant::now() - Duration::from_secs(1),
                             on_diag: Arc::clone(&req.on_diag),
                         },
                     )?;
@@ -1188,10 +1364,12 @@ float4 PSMain(VSOut i) : SV_Target {
                     if let Ok(mut subs) = stream.control.subs.lock() {
                         if let Some(sub) = subs.iter_mut().find(|s| s.monitor_id == req.monitor_id)
                         {
+                            sub.generation = req.generation;
                             sub.wallpaper_id = req.wallpaper_id.to_string();
                             sub.fit_mode = req.fit_mode;
                             sub.paused = req.paused;
                             sub.target_fps = req.target_fps.clamp(15, 144);
+                            sub.playback_speed = req.playback_speed.clamp(0.25, 4.0);
                             sub.on_diag = Arc::clone(&req.on_diag);
                         }
                     }
@@ -1213,6 +1391,7 @@ float4 PSMain(VSOut i) : SV_Target {
                     &mut inner.streams,
                     stream_key.clone(),
                     StreamSub {
+                        generation: req.generation,
                         monitor_id: req.monitor_id.to_string(),
                         wallpaper_id: req.wallpaper_id.to_string(),
                         hwnd,
@@ -1220,6 +1399,8 @@ float4 PSMain(VSOut i) : SV_Target {
                         fit_mode: req.fit_mode,
                         paused: req.paused,
                         target_fps: req.target_fps.clamp(15, 144),
+                        playback_speed: req.playback_speed.clamp(0.25, 4.0),
+                        last_presented: Instant::now() - Duration::from_secs(1),
                         on_diag: Arc::clone(&req.on_diag),
                     },
                 ) {
@@ -1254,6 +1435,12 @@ float4 PSMain(VSOut i) : SV_Target {
             key: PathBuf,
             sub: StreamSub,
         ) -> VistaraResult<()> {
+            // BUG-07: evict dead/exited decoder streams before reusing.
+            if streams.get(&key).map(|s| !s.is_alive()).unwrap_or(false) {
+                if let Some(dead) = streams.remove(&key) {
+                    dead.signal_stop();
+                }
+            }
             if let Some(stream) = streams.get(&key) {
                 if let Ok(mut subs) = stream.control.subs.lock() {
                     subs.retain(|s| s.monitor_id != sub.monitor_id);
@@ -1350,6 +1537,23 @@ float4 PSMain(VSOut i) : SV_Target {
             }
         }
 
+        pub fn update_speed(&self, monitor_id: &str, speed: f32) {
+            let spd = speed.clamp(0.25, 4.0);
+            if let Ok(inner) = self.inner.lock() {
+                if let Some(entry) = inner.monitors.get(monitor_id) {
+                    if let Some(stream) = inner.streams.get(&entry.stream_key) {
+                        if let Ok(mut subs) = stream.control.subs.lock() {
+                            if let Some(sub) = subs.iter_mut().find(|s| s.monitor_id == monitor_id)
+                            {
+                                sub.playback_speed = spd;
+                            }
+                        }
+                        stream.control.wake.notify_all();
+                    }
+                }
+            }
+        }
+
         pub fn set_paused(&self, monitor_id: &str, paused: bool) {
             if let Ok(mut inner) = self.inner.lock() {
                 let key = if let Some(entry) = inner.monitors.get_mut(monitor_id) {
@@ -1367,6 +1571,12 @@ float4 PSMain(VSOut i) : SV_Target {
                             }
                         }
                         stream.control.wake.notify_all();
+                    }
+                }
+                // BUG-06: Only trim shared context when ALL monitors are paused.
+                if paused && inner.monitors.values().all(|m| m.paused) {
+                    if let Some(ctx) = inner.ctx.as_ref() {
+                        ctx.trim();
                     }
                 }
             }
@@ -1476,7 +1686,7 @@ float4 PSMain(VSOut i) : SV_Target {
 
             let res = (|| -> Result<(u32, u32, u32), String> {
                 let ctx = SharedD3D11Context::new().map_err(|e| e.to_string())?;
-                let (reader, w, h, mf_path) = open_hw_source_reader(&ctx, video_path)?;
+                let (reader, w, h, _color_params, mf_path) = open_hw_source_reader(&ctx, video_path)?;
                 let mut stream_flags = 0u32;
                 let mut sample: Option<IMFSample> = None;
                 reader
@@ -1560,6 +1770,7 @@ mod win_impl {
         }
         pub fn update_settings(&self, _monitor_id: &str, _fit_mode: FitMode, _target_fps: u32) {}
         pub fn set_paused(&self, _monitor_id: &str, _paused: bool) {}
+        pub fn update_speed(&self, _monitor_id: &str, _speed: f32) {}
         pub fn set_all_paused(&self, _paused: bool) {}
         pub fn reattach_host(
             &self,
@@ -1581,6 +1792,33 @@ pub use win_impl::D3D11VideoManager;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn color_params_handles_matrices_range_and_hdr() {
+        let bt709_lim = win_impl::resolve_color_params(1, 2, 0).expect("BT.709 limited");
+        assert_eq!(bt709_lim[0], 0.0);
+        assert_eq!(bt709_lim[1], 0.0);
+
+        let bt601_full = win_impl::resolve_color_params(2, 1, 0).expect("BT.601 full");
+        assert_eq!(bt601_full[0], 1.0);
+        assert_eq!(bt601_full[1], 1.0);
+
+        let bt2020_lim = win_impl::resolve_color_params(4, 2, 0).expect("BT.2020 limited");
+        assert_eq!(bt2020_lim[0], 2.0);
+        assert_eq!(bt2020_lim[1], 0.0);
+
+        assert!(win_impl::resolve_color_params(4, 2, 16).is_err(), "PQ HDR rejected");
+        assert!(win_impl::resolve_color_params(4, 2, 18).is_err(), "HLG HDR rejected");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detects_dxgi_device_lost_errors() {
+        assert!(win_impl::is_dxgi_device_lost_error("SwapChain::Present: Err(0x887A0005)"));
+        assert!(win_impl::is_dxgi_device_lost_error("DXGI_ERROR_DEVICE_RESET (0x887A0007)"));
+        assert!(!win_impl::is_dxgi_device_lost_error("ReadSample: transient error"));
+    }
 
     #[test]
     fn probe_d3d11_video_hardware_decode_prototype() {

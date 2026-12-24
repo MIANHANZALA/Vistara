@@ -5,6 +5,7 @@ import { CUSTOM_LIMITS, estimateCustomSizeMb, parseClampedDimension } from '../.
 import { defaultCustomization, formatQualityLabel, makeCacheKey } from '../../state/VistaraContext'
 import { computeDropdownPosition } from '../../components/ui/Select'
 import { isLocalWallpaper } from '../../components/wallpaper/WallpaperMedia'
+import { safeFiniteNumber, validatePresetJson } from '../presetSchema'
 import type { QualityTier } from '../../types/vistara'
 
 describe('Vistara core frontend helpers', () => {
@@ -104,5 +105,33 @@ describe('Vistara core frontend helpers', () => {
     expect(parseClampedDimension(' 1440px ', CUSTOM_LIMITS.height.min, CUSTOM_LIMITS.height.max, 2160)).toBe(1440)
     expect(parseClampedDimension('12', CUSTOM_LIMITS.fps.min, CUSTOM_LIMITS.fps.max, 60)).toBe(15)
     expect(parseClampedDimension('240', CUSTOM_LIMITS.fps.min, CUSTOM_LIMITS.fps.max, 60)).toBe(144)
+  })
+
+  it('validates preset JSON strictly and guards finite numbers', () => {
+    const defaults = defaultCustomization('wp-1')
+    expect(validatePresetJson('not-json', 'wp-1', defaults).ok).toBe(false)
+    expect(validatePresetJson('[]', 'wp-1', defaults).ok).toBe(false)
+    expect(validatePresetJson('{"brightness":"bright"}', 'wp-1', defaults).ok).toBe(false)
+    expect(validatePresetJson('{"blurPx":null}', 'wp-1', defaults).ok).toBe(false)
+    expect(validatePresetJson('{"overlayText":123}', 'wp-1', defaults).ok).toBe(false)
+    expect(validatePresetJson('{"unknown":1}', 'wp-1', defaults).ok).toBe(false)
+
+    const valid = validatePresetJson(
+      '{"blurPx":12,"brightness":1.2,"muted":false,"overlayText":"Vistara"}',
+      'wp-1',
+      defaults
+    )
+    expect(valid.ok).toBe(true)
+    if (valid.ok) {
+      expect(valid.value.wallpaperId).toBe('wp-1')
+      expect(valid.value.blurPx).toBe(12)
+      expect(valid.value.muted).toBe(false)
+      expect(valid.value.overlayText).toBe('Vistara')
+    }
+
+    expect(safeFiniteNumber(undefined, 0)).toBe(0)
+    expect(safeFiniteNumber(Number.NaN, 0)).toBe(0)
+    expect(safeFiniteNumber(Number.POSITIVE_INFINITY, 0)).toBe(0)
+    expect(safeFiniteNumber(42.5, 0)).toBe(42.5)
   })
 })

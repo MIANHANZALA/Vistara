@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react'
 import { defaultCustomization, formatQualityLabel, useVistara } from '../../state/VistaraContext'
+import { validatePresetJson } from '../../lib/presetSchema'
 import type {
   CustomQualitySpec,
   FitMode,
@@ -138,17 +139,19 @@ export default function WallpaperDetailModal() {
   const handleImportPreset = async () => {
     try {
       const text = await navigator.clipboard?.readText()
-      if (!text) return
-      const parsed = JSON.parse(text) as Partial<WallpaperCustomization>
-      const merged: WallpaperCustomization = {
-        ...defaultCustomization(wp.id),
-        ...parsed,
-        wallpaperId: wp.id,
+      if (!text) {
+        pushToast('Clipboard is empty', wp.title, 'error')
+        return
       }
-      setStudio(merged)
-      await saveCustomization(merged)
+      const res = validatePresetJson(text, wp.id, defaultCustomization(wp.id))
+      if (!res.ok) {
+        pushToast('Invalid preset JSON', res.error, 'error')
+        return
+      }
+      setStudio(res.value)
+      await saveCustomization(res.value)
     } catch {
-      pushToast('Clipboard does not contain a valid preset JSON')
+      pushToast('Could not read preset from clipboard', wp.title, 'error')
     }
   }
 

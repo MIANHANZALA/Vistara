@@ -22,6 +22,7 @@ pub struct DecodedFrame {
 
 #[derive(Debug, Clone)]
 pub struct CpuVideoDiagnostics {
+    pub generation: u64,
     pub monitor_id: String,
     pub wallpaper_id: String,
     pub hwnd: isize,
@@ -35,6 +36,8 @@ pub struct CpuVideoDiagnostics {
 pub type DiagCallback = Arc<dyn Fn(CpuVideoDiagnostics) + Send + Sync>;
 
 pub struct CpuVideoAttachRequest<'a> {
+    pub playback_speed: f32,
+    pub generation: u64,
     pub monitor_id: &'a str,
     pub wallpaper_id: &'a str,
     pub path: &'a Path,
@@ -46,6 +49,33 @@ pub struct CpuVideoAttachRequest<'a> {
     pub paused: bool,
     pub target_fps: u32,
     pub on_diag: DiagCallback,
+}
+
+/// Monotonic media clock used independently of presentation cadence.
+#[derive(Debug, Clone)]
+pub struct PlaybackClock {
+    pub base_media_pts_100ns: i64,
+    anchor: std::time::Instant,
+    pub playback_speed: f32,
+    pub paused: bool,
+}
+
+impl PlaybackClock {
+    pub fn new(base_media_pts_100ns: i64, playback_speed: f32, paused: bool) -> Self {
+        Self { base_media_pts_100ns, anchor: std::time::Instant::now(), playback_speed: playback_speed.clamp(0.25, 4.0), paused }
+    }
+    pub fn media_pts_100ns(&self) -> i64 {
+        if self.paused { self.base_media_pts_100ns } else {
+            self.base_media_pts_100ns.saturating_add((self.anchor.elapsed().as_secs_f64() * 10_000_000.0 * self.playback_speed as f64) as i64)
+        }
+    }
+    pub fn reset(&mut self, pts: i64) { self.base_media_pts_100ns = pts; self.anchor = std::time::Instant::now(); }
+    pub fn set_paused(&mut self, paused: bool) {
+        if paused != self.paused { self.base_media_pts_100ns = self.media_pts_100ns(); self.anchor = std::time::Instant::now(); self.paused = paused; }
+    }
+    pub fn set_speed(&mut self, speed: f32) {
+        self.base_media_pts_100ns = self.media_pts_100ns(); self.anchor = std::time::Instant::now(); self.playback_speed = speed.clamp(0.25, 4.0);
+    }
 }
 
 /// Strips Windows extended-length verbatim path prefixes (`\\?\`, `\\?\UNC\`)
@@ -156,6 +186,31 @@ pub fn is_mf_video_candidate(path: &Path) -> bool {
             )
         })
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod playback_clock_tests {
+    use super::PlaybackClock;
+    #[test]
+    fn playback_clock_speed_pause_loop_and_clamp() {
+        let mut clock = PlaybackClock::new(100, 2.0, false);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let moving = clock.media_pts_100ns();
+        assert!(moving > 100);
+        clock.set_paused(true);
+        let frozen = clock.media_pts_100ns();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(clock.media_pts_100ns(), frozen);
+        clock.set_paused(false);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(clock.media_pts_100ns() > frozen);
+        clock.reset(0);
+        assert!(clock.media_pts_100ns() < 1_000_000);
+        clock.set_speed(99.0);
+        assert_eq!(clock.playback_speed, 4.0);
+        clock.set_speed(0.0);
+        assert_eq!(clock.playback_speed, 0.25);
+    }
 }
 
 #[cfg(test)]
@@ -488,17 +543,21 @@ mod win_impl {
     }
 
     struct StreamSubscriber {
+        generation: u64,
         monitor_id: String,
         wallpaper_id: String,
         hwnd: isize,
         paint_state: Arc<Mutex<HostPaintState>>,
         paused: bool,
         target_fps: u32,
+        playback_speed: f32,
+        last_presented: Instant,
         on_diag: DiagCallback,
     }
 
     struct StreamControl {
         stop: AtomicBool,
+        alive: AtomicBool,
         subs: Mutex<Vec<StreamSubscriber>>,
         wake: Condvar,
     }
@@ -509,21 +568,43 @@ mod win_impl {
     }
 
     impl SharedDecodeStream {
-        fn spawn(path: PathBuf) -> Self {
+        fn spawn(path: PathBuf) -> Result<Self, String> {
             let control = Arc::new(StreamControl {
                 stop: AtomicBool::new(false),
+                alive: AtomicBool::new(true),
                 subs: Mutex::new(Vec::new()),
                 wake: Condvar::new(),
             });
             let ctrl = Arc::clone(&control);
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
             let handle = thread::Builder::new()
                 .name("vistara-mf-cpu-decode".into())
-                .spawn(move || run_decode_thread(&path, &ctrl))
-                .ok();
-            Self {
-                control,
-                thread: Mutex::new(handle),
+                .spawn(move || run_decode_thread(&path, &ctrl, ready_tx))
+                .map_err(|e| format!("spawn cpu decode thread: {e}"))?;
+
+            match ready_rx.recv_timeout(Duration::from_secs(3)) {
+                Ok(Ok(())) => Ok(Self {
+                    control,
+                    thread: Mutex::new(Some(handle)),
+                }),
+                Ok(Err(err)) => {
+                    control.stop.store(true, Ordering::SeqCst);
+                    control.alive.store(false, Ordering::Release);
+                    control.wake.notify_all();
+                    let _ = handle.join();
+                    Err(err)
+                }
+                Err(_) => {
+                    control.stop.store(true, Ordering::SeqCst);
+                    control.alive.store(false, Ordering::Release);
+                    control.wake.notify_all();
+                    Err("CPU Media Foundation decoder initialization timed out".into())
+                }
             }
+        }
+
+        fn is_alive(&self) -> bool {
+            self.control.alive.load(Ordering::Acquire) && !self.control.stop.load(Ordering::Acquire)
         }
 
         fn signal_stop(&self) {
@@ -551,6 +632,7 @@ mod win_impl {
                         (
                             Arc::clone(&s.on_diag),
                             CpuVideoDiagnostics {
+                                generation: s.generation,
                                 monitor_id: s.monitor_id.clone(),
                                 wallpaper_id: s.wallpaper_id.clone(),
                                 hwnd: s.hwnd,
@@ -580,6 +662,7 @@ mod win_impl {
                         (
                             Arc::clone(&s.on_diag),
                             CpuVideoDiagnostics {
+                                generation: s.generation,
                                 monitor_id: s.monitor_id.clone(),
                                 wallpaper_id: s.wallpaper_id.clone(),
                                 hwnd: s.hwnd,
@@ -599,23 +682,35 @@ mod win_impl {
         }
     }
 
-    fn run_decode_thread(path: &Path, ctrl: &StreamControl) {
+    fn run_decode_thread(
+        path: &Path,
+        ctrl: &StreamControl,
+        ready_tx: mpsc::SyncSender<Result<(), String>>,
+    ) {
         unsafe {
             let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
             let mf_started = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok();
             if !mf_started {
-                emit_error_to_subs(ctrl, "MFStartup failed");
+                let msg = "MFStartup failed";
+                let _ = ready_tx.try_send(Err(msg.into()));
+                ctrl.alive.store(false, Ordering::Release);
+                emit_error_to_subs(ctrl, msg);
                 if com_ok {
                     CoUninitialize();
                 }
                 return;
             }
 
-            let res = decode_loop(path, ctrl);
+            let mut ready_tx = Some(ready_tx);
+            let res = decode_loop(path, ctrl, &mut ready_tx);
             if let Err(err) = res {
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.try_send(Err(err.clone()));
+                }
                 tracing::warn!(path = %path.display(), error = %err, "CPU Media Foundation decode stopped with error");
                 emit_error_to_subs(ctrl, &err);
             }
+            ctrl.alive.store(false, Ordering::Release);
 
             let _ = MFShutdown();
             if com_ok {
@@ -624,7 +719,11 @@ mod win_impl {
         }
     }
 
-    unsafe fn decode_loop(path: &Path, ctrl: &StreamControl) -> Result<(), String> {
+    unsafe fn decode_loop(
+        path: &Path,
+        ctrl: &StreamControl,
+        ready_tx: &mut Option<mpsc::SyncSender<Result<(), String>>>,
+    ) -> Result<(), String> {
         let mut attrs: Option<IMFAttributes> = None;
         MFCreateAttributes(&mut attrs, 3).map_err(|e| format!("MFCreateAttributes: {e}"))?;
         let attrs = attrs.ok_or("MFCreateAttributes returned null")?;
@@ -681,7 +780,12 @@ mod win_impl {
         let src_stride = default_stride.unsigned_abs() as usize;
         let row_bytes = (width as usize) * 4;
 
-        let mut last_present = Instant::now() - Duration::from_secs(1);
+        if let Some(tx) = ready_tx.take() {
+            let _ = tx.try_send(Ok(()));
+        }
+
+        let mut clock = super::PlaybackClock::new(0, 1.0, false);
+        let mut clock_initialized = false;
         let mut last_diag = Instant::now() - Duration::from_secs(5);
         let mut fps_window_start = Instant::now();
         let mut fps_frames = 0u32;
@@ -693,7 +797,7 @@ mod win_impl {
                 break;
             }
 
-            let target_fps = {
+            let active_speed = {
                 let mut guard = ctrl.subs.lock().map_err(|_| "stream mutex poisoned")?;
                 loop {
                     if ctrl.stop.load(Ordering::SeqCst) {
@@ -702,15 +806,16 @@ mod win_impl {
                     if guard.is_empty() {
                         return Ok(());
                     }
-                    let max_fps = guard
+                    let speed_opt = guard
                         .iter()
                         .filter(|s| !s.paused)
-                        .map(|s| s.target_fps.clamp(15, 144))
-                        .max();
-                    if let Some(fps) = max_fps {
-                        break fps;
+                        .map(|s| s.playback_speed.clamp(0.25, 4.0))
+                        .next();
+                    if let Some(spd) = speed_opt {
+                        break spd;
                     }
                     drop(guard);
+                    clock.set_paused(true);
                     emit_paused_to_subs(ctrl, width, height);
                     guard = ctrl.subs.lock().map_err(|_| "stream mutex poisoned")?;
                     if !ctrl.stop.load(Ordering::SeqCst)
@@ -724,16 +829,20 @@ mod win_impl {
                     }
                 }
             };
+            clock.set_paused(false);
+            if (clock.playback_speed - active_speed).abs() > 0.001 {
+                clock.set_speed(active_speed);
+            }
 
-            let interval = compute_frame_interval(target_fps);
             let mut stream_flags = 0u32;
+            let mut timestamp_100ns = 0i64;
             let mut sample: Option<IMFSample> = None;
             let read_res = reader.ReadSample(
                 MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
                 0,
                 None,
                 Some(&mut stream_flags),
-                None,
+                Some(&mut timestamp_100ns),
                 Some(&mut sample),
             );
             if let Err(err) = read_res {
@@ -744,6 +853,8 @@ mod win_impl {
                 reader
                     .SetCurrentPosition(&GUID::zeroed(), &zero)
                     .map_err(|e| format!("Failed to loop video at end-of-stream: {e}"))?;
+                clock.reset(0);
+                clock_initialized = false;
                 continue;
             }
 
@@ -751,18 +862,44 @@ mod win_impl {
                 continue;
             };
 
-            // Skip BGRA copy and GDI blit if arriving ahead of enforced target_fps.
-            let now = Instant::now();
-            let elapsed = now.duration_since(last_present);
-            if elapsed < interval {
-                let sleep_for = interval.saturating_sub(elapsed);
-                if sleep_for > Duration::from_millis(2) {
-                    thread::sleep(sleep_for);
-                } else {
-                    continue;
+            // BUG-01: Pace presentation strictly by media PTS vs monotonic clock,
+            // completely decoupled from per-monitor FPS caps.
+            if !clock_initialized {
+                clock.reset(timestamp_100ns.max(0));
+                clock_initialized = true;
+            } else {
+                let clock_pts = clock.media_pts_100ns();
+                let delta_100ns = timestamp_100ns.saturating_sub(clock_pts);
+                if delta_100ns > 20_000 {
+                    // Wait until this sample's PTS arrives (bounded to avoid stalling on bad timestamps).
+                    let wait_secs =
+                        (delta_100ns as f64 / 10_000_000.0 / f64::from(clock.playback_speed))
+                            .min(0.25);
+                    if wait_secs > 0.002 {
+                        thread::sleep(Duration::from_secs_f64(wait_secs));
+                    }
+                } else if delta_100ns < -1_000_000 {
+                    // Severely behind (e.g. system stall or VFR jump): resync clock.
+                    clock.reset(timestamp_100ns.max(0));
                 }
             }
-            last_present = Instant::now();
+
+            // BUG-23: Skip BGRA copy if no unpaused subscriber is due for a frame.
+            let now = Instant::now();
+            let any_due = ctrl
+                .subs
+                .lock()
+                .map(|subs| {
+                    subs.iter().any(|s| {
+                        !s.paused
+                            && now.duration_since(s.last_presented)
+                                >= compute_frame_interval(s.target_fps)
+                    })
+                })
+                .unwrap_or(false);
+            if !any_due {
+                continue;
+            }
 
             let buffer: IMFMediaBuffer = sample
                 .ConvertToContiguousBuffer()
@@ -812,9 +949,13 @@ mod win_impl {
 
             let mut diag_batch = Vec::new();
             let should_diag = !reported_first_frame || last_diag.elapsed().as_secs_f32() >= 2.0;
-            if let Ok(subs) = ctrl.subs.lock() {
-                for s in subs.iter() {
-                    if !s.paused {
+            if let Ok(mut subs) = ctrl.subs.lock() {
+                for s in subs.iter_mut() {
+                    if !s.paused
+                        && now.duration_since(s.last_presented)
+                            >= compute_frame_interval(s.target_fps)
+                    {
+                        s.last_presented = now;
                         if let Ok(mut ps) = s.paint_state.lock() {
                             ps.frame = Some(Arc::clone(&frame));
                         }
@@ -825,6 +966,7 @@ mod win_impl {
                             diag_batch.push((
                                 Arc::clone(&s.on_diag),
                                 CpuVideoDiagnostics {
+                                    generation: s.generation,
                                     monitor_id: s.monitor_id.clone(),
                                     wallpaper_id: s.wallpaper_id.clone(),
                                     hwnd: s.hwnd,
@@ -845,8 +987,8 @@ mod win_impl {
                         path = %mf_path,
                         width,
                         height,
-                        target_fps,
-                        "CPU Media Foundation decode active"
+                        speed = active_speed,
+                        "CPU Media Foundation decode active (PTS clock)"
                     );
                 }
                 reported_first_frame = true;
@@ -897,12 +1039,17 @@ mod win_impl {
             let canonical = req.path.canonicalize().unwrap_or_else(|_| req.path.to_path_buf());
             let mut state = self.inner.lock().expect("cpu_video mutex poisoned");
 
-            // Detach existing subscriber on this monitor if changing video file.
+            // Evict dead/exited streams (BUG-07) before deciding whether to reuse.
             let reuse_host = state
                 .hosts
                 .get(req.monitor_id)
-                .map(|e| e.stream_key == canonical)
-                .unwrap_or(false);
+                .map(|e| e.stream_key == canonical && win_plat::is_window_valid(e.host.hwnd))
+                .unwrap_or(false)
+                && state
+                    .streams
+                    .get(&canonical)
+                    .map(|s| s.is_alive())
+                    .unwrap_or(false);
 
             if reuse_host {
                 if let Some(entry) = state.hosts.get_mut(req.monitor_id) {
@@ -925,8 +1072,10 @@ mod win_impl {
                             if let Some(sub) =
                                 subs.iter_mut().find(|s| s.monitor_id == req.monitor_id)
                             {
+                                sub.generation = req.generation;
                                 sub.paused = req.paused;
                                 sub.target_fps = req.target_fps.clamp(15, 144);
+                                sub.playback_speed = req.playback_speed.clamp(0.25, 4.0);
                                 sub.wallpaper_id = req.wallpaper_id.to_string();
                                 sub.on_diag = Arc::clone(&req.on_diag);
                             }
@@ -937,29 +1086,50 @@ mod win_impl {
                 }
             }
 
+            // BUG-25: always unsubscribe old stream when replacing an invalid or changed host.
             if let Some(old) = state.hosts.remove(req.monitor_id) {
                 Self::unsubscribe_and_maybe_stop(&mut state.streams, &old.stream_key, req.monitor_id);
                 old.host.shutdown();
             }
 
+            // BUG-07: evict any dead/exited stream for this canonical path.
+            if state
+                .streams
+                .get(&canonical)
+                .map(|s| !s.is_alive())
+                .unwrap_or(false)
+            {
+                if let Some(dead) = state.streams.remove(&canonical) {
+                    dead.signal_stop();
+                }
+            }
+
+            let stream = if let Some(existing) = state.streams.get(&canonical) {
+                Arc::clone(existing)
+            } else {
+                let spawned = Arc::new(
+                    SharedDecodeStream::spawn(canonical.clone()).map_err(VistaraError::Platform)?,
+                );
+                state.streams.insert(canonical.clone(), Arc::clone(&spawned));
+                spawned
+            };
+
             let host = CpuWindowHost::spawn(req.x, req.y, req.width, req.height, req.fit_mode)?;
             let hwnd = host.hwnd;
             let paint_state = Arc::clone(&host.paint_state);
 
-            let stream = state
-                .streams
-                .entry(canonical.clone())
-                .or_insert_with(|| Arc::new(SharedDecodeStream::spawn(canonical.clone())))
-                .clone();
-
             if let Ok(mut subs) = stream.control.subs.lock() {
+                subs.retain(|s| s.monitor_id != req.monitor_id);
                 subs.push(StreamSubscriber {
+                    generation: req.generation,
                     monitor_id: req.monitor_id.to_string(),
                     wallpaper_id: req.wallpaper_id.to_string(),
                     hwnd,
                     paint_state,
                     paused: req.paused,
                     target_fps: req.target_fps.clamp(15, 144),
+                    playback_speed: req.playback_speed.clamp(0.25, 4.0),
+                    last_presented: Instant::now() - Duration::from_secs(1),
                     on_diag: Arc::clone(&req.on_diag),
                 });
             }
@@ -1049,6 +1219,23 @@ mod win_impl {
                             {
                                 sub.paused = paused;
                                 sub.target_fps = clamped;
+                            }
+                        }
+                        stream.control.wake.notify_all();
+                    }
+                }
+            }
+        }
+
+        pub fn update_speed(&self, monitor_id: &str, speed: f32) {
+            let spd = speed.clamp(0.25, 4.0);
+            if let Ok(state) = self.inner.lock() {
+                if let Some(entry) = state.hosts.get(monitor_id) {
+                    if let Some(stream) = state.streams.get(&entry.stream_key) {
+                        if let Ok(mut subs) = stream.control.subs.lock() {
+                            if let Some(sub) = subs.iter_mut().find(|s| s.monitor_id == monitor_id)
+                            {
+                                sub.playback_speed = spd;
                             }
                         }
                         stream.control.wake.notify_all();
@@ -1164,6 +1351,7 @@ mod win_impl {
         }
 
         pub fn set_all_paused(&self, _paused: bool) {}
+        pub fn update_speed(&self, _monitor_id: &str, _speed: f32) {}
 
         pub fn reposition_host(
             &self,

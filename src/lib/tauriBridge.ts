@@ -199,6 +199,11 @@ export async function startDownloadIPC(params: {
   customSpec?: CustomQualitySpec
   targetMonitorId: string
   autoApply: boolean
+  fitMode?: FitMode
+  volume?: number
+  muted?: boolean
+  speed?: number
+  mouseInteractive?: boolean
 }): Promise<string | null> {
   return invokeSafe<string>('start_download', {
     wallpaper: {
@@ -214,6 +219,11 @@ export async function startDownloadIPC(params: {
     customSpec: params.quality === 'custom' ? params.customSpec ?? null : null,
     targetMonitorId: params.targetMonitorId,
     autoApply: params.autoApply,
+    fitMode: params.fitMode ?? null,
+    volume: params.volume ?? null,
+    muted: params.muted ?? null,
+    speed: params.speed ?? null,
+    mouseInteractive: params.mouseInteractive ?? null,
   })
 }
 
@@ -245,16 +255,32 @@ export async function listCacheIPC(): Promise<
   return invokeSafe('list_cache')
 }
 
-export async function deleteCacheItemIPC(cacheKey: string): Promise<void> {
-  await invokeSafe('delete_cache_item', { cacheKey })
+export async function deleteCacheItemIPC(cacheKey: string): Promise<boolean> {
+  if (!isTauriRuntime()) return true
+  try {
+    const { invoke } = await import('@tauri-apps/api/core')
+    await invoke('delete_cache_item', { cacheKey })
+    return true
+  } catch (err) {
+    console.warn('[tauriBridge] delete_cache_item failed:', err)
+    return false
+  }
 }
 
 export async function clearUnusedCacheIPC(): Promise<number | null> {
   return invokeSafe<number>('clear_unused_cache')
 }
 
-export async function clearAllCacheIPC(): Promise<void> {
-  await invokeSafe('clear_all_cache')
+export async function clearAllCacheIPC(): Promise<boolean> {
+  if (!isTauriRuntime()) return true
+  try {
+    const { invoke } = await import('@tauri-apps/api/core')
+    await invoke('clear_all_cache')
+    return true
+  } catch (err) {
+    console.warn('[tauriBridge] clear_all_cache failed:', err)
+    return false
+  }
 }
 
 export async function verifyCacheIntegrityIPC(): Promise<{ valid: number; removed: number } | null> {
@@ -305,8 +331,16 @@ export async function getWallpaperCustomizationIPC(
 
 export async function saveWallpaperCustomizationIPC(
   customization: WallpaperCustomization
-): Promise<void> {
-  await invokeSafe('save_wallpaper_customization', { customization })
+): Promise<boolean> {
+  if (!isTauriRuntime()) return true
+  try {
+    const { invoke } = await import('@tauri-apps/api/core')
+    await invoke('save_wallpaper_customization', { custom: customization })
+    return true
+  } catch (err) {
+    console.warn('[tauriBridge] save_wallpaper_customization failed:', err)
+    return false
+  }
 }
 
 export async function resetWallpaperCustomizationIPC(wallpaperId: string): Promise<void> {

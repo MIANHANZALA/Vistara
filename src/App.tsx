@@ -3,6 +3,7 @@ import CommandPalette from './components/layout/CommandPalette'
 import Sidebar from './components/layout/Sidebar'
 import TopBar from './components/layout/TopBar'
 import ToastContainer from './components/ui/ToastContainer'
+import ErrorBoundary from './components/ui/ErrorBoundary'
 import WallpaperDetailModal from './components/wallpaper/WallpaperDetailModal'
 import { installFx } from './lib/fx'
 import { VistaraProvider, useVistara } from './state/VistaraContext'
@@ -73,8 +74,10 @@ function VistaraShell() {
 
 export default function App() {
   return (
-    <VistaraProvider>
-      <VistaraShell />
-    </VistaraProvider>
+    <ErrorBoundary>
+      <VistaraProvider>
+        <VistaraShell />
+      </VistaraProvider>
+    </ErrorBoundary>
   )
 }

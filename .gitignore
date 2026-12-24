@@ -33,3 +33,4 @@ secrets.*
 Thumbs.db
 .idea/
 release-artifacts/
+_reference/

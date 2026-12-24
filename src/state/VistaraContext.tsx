@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react'
 import { INITIAL_CACHE, INITIAL_MONITORS, WALLPAPERS } from '../data/catalog'
+import { safeFiniteNumber } from '../lib/presetSchema'
 import { estimateCustomSizeMb } from '../components/ui/QualitySelector'
 import {
   advanceActivePlaylistIPC,
@@ -463,17 +464,22 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
     }>('download://progress', (evt) => {
       setDownloads((prev) => {
         const exists = prev.some((d) => d.id === evt.id)
+        const totalBytes = safeFiniteNumber(evt.totalBytes, 0)
+        const downloadedBytes = safeFiniteNumber(evt.downloadedBytes, 0)
+        const speedMbps = safeFiniteNumber(evt.speedMbps, 0)
+        const progress = Math.max(0, Math.min(100, safeFiniteNumber(evt.progress, 0)))
+        const etaSeconds = Math.max(0, Math.round(safeFiniteNumber(evt.etaSeconds, 0)))
         const mapped: DownloadItem = {
           id: evt.id,
           wallpaperId: evt.wallpaperId,
           quality: evt.quality,
           customSpec: evt.customSpec,
           targetMonitorId: evt.targetMonitorId as string | 'all',
-          progress: evt.progress,
-          totalMb: Math.max(1, Math.round(evt.totalBytes / (1024 * 1024))),
-          downloadedMb: Number((evt.downloadedBytes / (1024 * 1024)).toFixed(1)),
-          speedMbps: Number(evt.speedMbps.toFixed(1)),
-          etaSeconds: evt.etaSeconds,
+          progress,
+          totalMb: Math.max(1, Math.round(totalBytes / (1024 * 1024))),
+          downloadedMb: Number((downloadedBytes / (1024 * 1024)).toFixed(1)),
+          speedMbps: Number(speedMbps.toFixed(1)),
+          etaSeconds,
           status: evt.status,
           autoApply: true,
           addedAt: Date.now(),
@@ -529,12 +535,14 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
     }
   }, [pushToast])
 
+  const catalogReqSeqRef = useRef(0)
   const refreshCatalog = useCallback(async () => {
     if (!isTauriRuntime()) {
       setCatalogItems(WALLPAPERS)
       setCatalogNote('Browser preview mode — curated Vistara Open catalog loaded.')
       return
     }
+    const seq = ++catalogReqSeqRef.current
     setCatalogLoading(true)
     const res = await searchCatalogIPC({
       query: filters.query,
@@ -546,6 +554,8 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
       provider: filters.provider,
       page: 1,
     })
+    // BUG-32: Ignore stale responses from earlier searches.
+    if (seq !== catalogReqSeqRef.current) return
     setCatalogLoading(false)
     if (res) {
       setCatalogItems(res.items.length > 0 ? res.items : WALLPAPERS)
@@ -608,21 +618,47 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
 
   const toggleFavorite = useCallback(
     (wallpaperId: string) => {
-      void toggleFavoriteIPC(wallpaperId)
+      const wp =
+        importedWallpapers.find((w) => w.id === wallpaperId) ??
+        catalogItems.find((w) => w.id === wallpaperId) ??
+        WALLPAPERS.find((w) => w.id === wallpaperId)
+      let prevSnapshot: string[] = []
+      let existed = false
       setFavorites((prev) => {
-        const exists = prev.includes(wallpaperId)
-        const next = exists ? prev.filter((id) => id !== wallpaperId) : [...prev, wallpaperId]
-        const wp =
-          importedWallpapers.find((w) => w.id === wallpaperId) ??
-          catalogItems.find((w) => w.id === wallpaperId) ??
-          WALLPAPERS.find((w) => w.id === wallpaperId)
-        pushToast(
-          exists ? 'Removed from Favorites' : 'Saved to Favorites',
-          wp?.title,
-          exists ? 'neutral' : 'info'
-        )
-        return next
+        prevSnapshot = prev
+        existed = prev.includes(wallpaperId)
+        return existed ? prev.filter((id) => id !== wallpaperId) : [...prev, wallpaperId]
       })
+      if (wp) {
+        try {
+          const raw = localStorage.getItem('vistara.wallpaperMeta')
+          const map = raw ? (JSON.parse(raw) as Record<string, Wallpaper>) : {}
+          map[wp.id] = wp
+          localStorage.setItem('vistara.wallpaperMeta', JSON.stringify(map))
+        } catch {
+          // ignore storage quota errors
+        }
+      }
+      if (isTauriRuntime()) {
+        void toggleFavoriteIPC(wallpaperId).then((res) => {
+          if (res === null) {
+            setFavorites(prevSnapshot)
+            pushToast('Failed to update Favorites', wp?.title ?? wallpaperId, 'error')
+            return
+          }
+          pushToast(
+            existed ? 'Removed from Favorites' : 'Saved to Favorites',
+            wp?.title,
+            existed ? 'neutral' : 'info'
+          )
+        })
+      } else {
+        pushToast(
+          existed ? 'Removed from Favorites' : 'Saved to Favorites',
+          wp?.title,
+          existed ? 'neutral' : 'info'
+        )
+      }
     },
     [catalogItems, importedWallpapers, pushToast]
   )
@@ -910,6 +946,11 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
           customSpec,
           targetMonitorId: monitorTarget,
           autoApply: true,
+          fitMode: options?.fitMode,
+          volume: options?.volume ?? settings.volume,
+          muted: options?.muted ?? settings.muted,
+          speed: options?.speed,
+          mouseInteractive: options?.mouseInteractive,
         })
           .then((res) => {
             if (res === 'builtin-applied' || res === 'cached-applied' || res === 'local-applied') {
@@ -972,7 +1013,16 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
         'info'
       )
     },
-    [applyCachedWallpaper, applyLocalWallpaper, cached, pushToast, refreshRuntimeDiagnostics, targetMonitorId]
+    [
+      applyCachedWallpaper,
+      applyLocalWallpaper,
+      cached,
+      pushToast,
+      refreshRuntimeDiagnostics,
+      settings.muted,
+      settings.volume,
+      targetMonitorId,
+    ]
   )
 
   const applyRef = useRef(applyCachedWallpaper)
@@ -1073,34 +1123,68 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
 
   const removeCachedItem = useCallback(
     (key: string) => {
-      void deleteCacheItemIPC(key)
+      const prevSnapshot = cached
       setCached((prev) => prev.filter((c) => c.key !== key))
-      pushToast('Removed from cache')
+      if (isTauriRuntime()) {
+        void deleteCacheItemIPC(key).then((ok) => {
+          if (!ok) {
+            setCached(prevSnapshot)
+            pushToast('Failed to delete cache item', 'Protected or still in use', 'error')
+            return
+          }
+          pushToast('Removed from cache')
+        })
+      } else {
+        pushToast('Removed from cache')
+      }
     },
-    [pushToast]
+    [cached, pushToast]
   )
 
   const clearUnusedCache = useCallback(() => {
-    void clearUnusedCacheIPC()
+    const prevSnapshot = cached
     const activeKeys = new Set(
       monitors.map((m) => makeCacheKey(m.activeWallpaperId, m.activeQuality, m.customSpec))
     )
-    setCached((prev) => {
-      const kept = prev.filter((c) => c.key.startsWith('imported:') || activeKeys.has(c.key))
-      const removedCount = prev.length - kept.length
+    const kept = cached.filter((c) => c.key.startsWith('imported:') || activeKeys.has(c.key))
+    setCached(kept)
+    if (isTauriRuntime()) {
+      void clearUnusedCacheIPC().then((removed) => {
+        if (removed === null) {
+          setCached(prevSnapshot)
+          pushToast('Failed to clear unused cache', undefined, 'error')
+          return
+        }
+        pushToast(
+          removed > 0 ? `Cleared ${removed} unused cached item(s)` : 'No unused cache items',
+          'Active monitor and local imported wallpapers were preserved'
+        )
+      })
+    } else {
+      const removedCount = cached.length - kept.length
       pushToast(
         removedCount > 0 ? `Cleared ${removedCount} unused cached item(s)` : 'No unused cache items',
         'Active monitor and local imported wallpapers were preserved'
       )
-      return kept
-    })
-  }, [monitors, pushToast])
+    }
+  }, [cached, monitors, pushToast])
 
   const clearAllCache = useCallback(() => {
-    void clearAllCacheIPC()
+    const prevSnapshot = cached
     setCached((prev) => prev.filter((c) => c.key.startsWith('imported:')))
-    pushToast('Cache cleared', 'Remote downloaded cache removed; imported files preserved')
-  }, [pushToast])
+    if (isTauriRuntime()) {
+      void clearAllCacheIPC().then((ok) => {
+        if (!ok) {
+          setCached(prevSnapshot)
+          pushToast('Failed to clear cache', 'Active or protected items preserved', 'error')
+          return
+        }
+        pushToast('Cache cleared', 'Remote downloaded cache removed; imported files preserved')
+      })
+    } else {
+      pushToast('Cache cleared', 'Remote downloaded cache removed; imported files preserved')
+    }
+  }, [cached, pushToast])
 
   const verifyCacheIntegrity = useCallback(async () => {
     const res = await verifyCacheIntegrityIPC()
@@ -1220,12 +1304,16 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
 
   const saveCustomization = useCallback(
     async (custom: WallpaperCustomization) => {
+      const ok = await saveWallpaperCustomizationIPC(custom)
+      if (!ok) {
+        pushToast('Failed to save customization preset', custom.wallpaperId, 'error')
+        return
+      }
       try {
         localStorage.setItem(`vistara.custom.${custom.wallpaperId}`, JSON.stringify(custom))
       } catch {
         // ignore
       }
-      await saveWallpaperCustomizationIPC(custom)
       pushToast('Customization preset saved', custom.wallpaperId, 'success')
     },
     [pushToast]
@@ -1288,17 +1376,31 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
     })
   }, [pushToast])
 
-  const updateSettings = useCallback((patch: Partial<AppSettings>) => {
-    setSettings((prev) => {
-      const next = { ...prev, ...patch }
-      void saveSettingsIPC(next).then(() => {
-        void getEffectiveEngineConfig().then((cfg) => {
-          if (cfg) setEffectiveEngineConfig(cfg)
-        })
+  const updateSettings = useCallback(
+    (patch: Partial<AppSettings>) => {
+      let prevSnapshot: AppSettings | null = null
+      let nextSettings: AppSettings | null = null
+      setSettings((prev) => {
+        prevSnapshot = prev
+        const next = { ...prev, ...patch }
+        nextSettings = next
+        return next
       })
-      return next
-    })
-  }, [])
+      if (isTauriRuntime() && nextSettings) {
+        void saveSettingsIPC(nextSettings).then((saved) => {
+          if (!saved) {
+            if (prevSnapshot) setSettings(prevSnapshot)
+            pushToast('Failed to save settings', 'Changes reverted', 'error')
+            return
+          }
+          void getEffectiveEngineConfig().then((cfg) => {
+            if (cfg) setEffectiveEngineConfig(cfg)
+          })
+        })
+      }
+    },
+    [pushToast]
+  )
 
   const importFromPC = useCallback(async () => {
     if (isTauriRuntime()) {

@@ -5,6 +5,7 @@ import { formatQualityLabel, useVistara } from '../state/VistaraContext'
 import type { FitMode, QualityTier } from '../types/vistara'
 import Badge from '../components/ui/Badge'
 import Button from '../components/ui/Button'
+import ConfirmDialog from '../components/ui/ConfirmDialog'
 import QualitySelector from '../components/ui/QualitySelector'
 import Select from '../components/ui/Select'
 import Switch from '../components/ui/Switch'
@@ -33,6 +34,7 @@ export default function MonitorsView() {
 
   const [selectedMonitorId, setSelectedMonitorId] = useState(monitors[0]?.id ?? 'display-1')
   const [identifying, setIdentifying] = useState(false)
+  const [confirmRemoveAll, setConfirmRemoveAll] = useState(false)
 
   const selectedMonitor = monitors.find((m) => m.id === selectedMonitorId) ?? monitors[0]
   const findWp = (id: string) =>
@@ -99,11 +101,23 @@ export default function MonitorsView() {
               Identify
             </Button>
 
-            <Button variant="secondary" size="sm" onClick={() => void removeWallpaper('all')}>
+            <Button variant="secondary" size="sm" onClick={() => setConfirmRemoveAll(true)}>
               Remove All
             </Button>
           </div>
         </div>
+        <ConfirmDialog
+          open={confirmRemoveAll}
+          title="Remove all wallpapers?"
+          description="This stops all active live wallpapers and restores your previous desktop background on every monitor. Imported files and library entries will not be deleted."
+          confirmLabel="Remove All"
+          danger
+          onCancel={() => setConfirmRemoveAll(false)}
+          onConfirm={() => {
+            setConfirmRemoveAll(false)
+            void removeWallpaper('all')
+          }}
+        />
 
         {/* Visual Monitor Canvas */}
         <div className="mt-5 rounded-2xl border border-line bg-bg/55 p-5">
