@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
 
 use serde::{Deserialize, Serialize};
 use sysinfo::{Networks, ProcessRefreshKind, ProcessesToUpdate, System};
@@ -90,6 +93,8 @@ pub struct LiveHostDiagnostics {
     pub video_state: String,
     pub last_error: Option<String>,
     pub updated_at: i64,
+    #[serde(default)]
+    pub generation: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -354,6 +359,7 @@ impl FitMode {
 pub struct WallpaperEngine {
     pub inner: Arc<Mutex<EngineInner>>,
     host_op_lock: Mutex<()>,
+    apply_generation: AtomicU64,
     pub d3d11_video: platform::D3D11VideoManager,
     pub cpu_video: platform::CpuVideoManager,
 }
@@ -434,6 +440,32 @@ fn apply_saved_settings_to_payload(
         .fps_override
         .unwrap_or(fps_cap)
         .min(effective.effective_fps);
+}
+
+fn validate_apply_source(file_path: Option<&str>, is_live: bool) -> VistaraResult<()> {
+    if let Some(path) = file_path {
+        if !Path::new(path).is_file() {
+            return Err(crate::error::VistaraError::NotFound(path.to_string()));
+        }
+    } else if !is_live {
+        return Err(crate::error::VistaraError::NotFound(
+            "Static wallpaper file path is missing".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn diagnostic_ack_matches(
+    diag: &LiveHostDiagnostics,
+    monitor_id: &str,
+    wallpaper_id: &str,
+    generation: u64,
+) -> bool {
+    diag.monitor_id == monitor_id
+        && diag.wallpaper_id == wallpaper_id
+        && diag.generation == generation
+        && diag.attached
+        && diag.last_error.is_none()
 }
 
 fn clear_monitor_wallpaper(db: &Database, inner: &mut EngineInner, id: &str) -> VistaraResult<()> {
@@ -530,7 +562,8 @@ impl WallpaperEngine {
             || db
                 .get_imported_wallpaper(&req.wallpaper_id)?
                 .is_some_and(|r| r.kind == "live");
-        let mut status = self.apply(app, db, cfg, req)?;
+        let generation = self.apply_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut status = self.apply_with_generation(app, db, cfg, req, generation)?;
         if !is_live {
             return Ok(status);
         }
@@ -560,10 +593,9 @@ impl WallpaperEngine {
                 return Err(crate::error::VistaraError::Platform(err));
             }
             if !targets.is_empty()
-                && reports.iter().all(|item| {
-                    item.as_ref().is_some_and(|d| {
-                        d.wallpaper_id == wallpaper_id && d.attached && d.last_error.is_none()
-                    })
+                && targets.iter().zip(&reports).all(|(id, item)| {
+                    item.as_ref()
+                        .is_some_and(|d| diagnostic_ack_matches(d, id, &wallpaper_id, generation))
                 })
             {
                 let first = reports.iter().flatten().next().expect("nonempty reports");
@@ -588,7 +620,7 @@ impl WallpaperEngine {
         db: &Database,
         monitor_id: Option<&str>,
     ) -> VistaraResult<EngineStatus> {
-        let (targets, had_static_wallpaper) = {
+        let (targets, static_targets) = {
             let guard = self.inner.lock().expect("engine mutex poisoned");
             let targets = guard
                 .detected
@@ -596,23 +628,44 @@ impl WallpaperEngine {
                 .filter(|m| monitor_id.is_none_or(|target| m.id == target))
                 .map(|m| m.id.clone())
                 .collect::<Vec<_>>();
-            let had_static = targets.iter().any(|id| {
-                guard
-                    .configs
-                    .get(id)
-                    .and_then(|config| config.active_wallpaper_id.as_ref())
-                    .is_some()
-                    && !guard.attached_hwnds.contains_key(id)
-                    && !guard.live_payloads.contains_key(id)
-            });
-            (targets, had_static)
+            let static_targets = targets
+                .iter()
+                .filter_map(|id| {
+                    guard
+                        .configs
+                        .get(id)
+                        .and_then(|config| config.active_wallpaper_id.as_ref())
+                        .is_some()
+                        .then(|| guard.detected.iter().find(|m| &m.id == id).cloned())
+                        .flatten()
+                        .filter(|_| {
+                            !guard.attached_hwnds.contains_key(id)
+                                && !guard.live_payloads.contains_key(id)
+                        })
+                })
+                .collect::<Vec<_>>();
+            (targets, static_targets)
         };
         for id in targets {
             self.teardown_live_host(app, &id);
             let mut guard = self.inner.lock().expect("engine mutex poisoned");
             clear_monitor_wallpaper(db, &mut guard, &id)?;
         }
-        if had_static_wallpaper {
+        let mut restore_failed = false;
+        for monitor in static_targets {
+            let previous = db.get_monitor_previous_wallpaper(&monitor.id)?;
+            if platform::restore_monitor_static_wallpaper(
+                (monitor.x, monitor.y, monitor.width, monitor.height),
+                previous.as_deref(),
+            )
+            .is_err()
+            {
+                restore_failed = true;
+            } else {
+                db.clear_monitor_previous_wallpaper(&monitor.id)?;
+            }
+        }
+        if monitor_id.is_none() && restore_failed {
             let previous = db.get_previous_windows_wallpaper().ok().flatten();
             platform::restore_default_static_wallpaper(previous.as_deref())?;
         }
@@ -679,6 +732,7 @@ impl WallpaperEngine {
         Self {
             inner: Arc::new(Mutex::new(EngineInner::new(db))),
             host_op_lock: Mutex::new(()),
+            apply_generation: AtomicU64::new(0),
             d3d11_video: platform::D3D11VideoManager::new(),
             cpu_video: platform::CpuVideoManager::new(),
         }
@@ -689,7 +743,19 @@ impl WallpaperEngine {
         app: &AppHandle,
         db: &Database,
         cfg: &AppConfig,
+        req: ApplyWallpaperRequest,
+    ) -> VistaraResult<EngineStatus> {
+        let generation = self.apply_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.apply_with_generation(app, db, cfg, req, generation)
+    }
+
+    fn apply_with_generation(
+        &self,
+        app: &AppHandle,
+        db: &Database,
+        cfg: &AppConfig,
         mut req: ApplyWallpaperRequest,
+        generation: u64,
     ) -> VistaraResult<EngineStatus> {
         let wallpaper_id = req.wallpaper_id.clone();
         tracing::info!(wallpaper_id = %wallpaper_id, monitor_id = ?req.monitor_id, "Applying wallpaper");
@@ -729,19 +795,29 @@ impl WallpaperEngine {
                 tracing::error!(error = %error, "Wallpaper apply failed");
                 return Err(error);
             }
+            validate_apply_source(req.file_path.as_deref(), req.is_live)?;
+            let previous_configs = {
+                let guard = self.inner.lock().expect("engine mutex poisoned");
+                targets
+                    .iter()
+                    .filter_map(|m| guard.configs.get(&m.id).cloned().map(|r| (m.id.clone(), r)))
+                    .collect::<HashMap<_, _>>()
+            };
 
             if !req.is_live {
-                if let Some(previous_path) = platform::get_current_static_wallpaper_path() {
-                    if !previous_path.ends_with("active-static-wallpaper.png") {
-                        db.save_previous_windows_wallpaper_if_unset(&previous_path)?;
-                    }
-                }
                 // Detach any active live host windows on target monitors and apply native static wallpaper
                 for m in &targets {
                     self.teardown_live_host(app, &m.id);
                     if let Some(path_str) = &req.file_path {
                         let p = Path::new(path_str);
-                        if p.exists() {
+                        if let Some(previous) = platform::get_monitor_static_wallpaper_path((
+                            m.x, m.y, m.width, m.height,
+                        )) {
+                            if !previous.ends_with("active-static-wallpaper.png") {
+                                db.save_monitor_previous_wallpaper_if_unset(&m.id, &previous)?;
+                            }
+                        }
+                        if p.is_file() {
                             platform::apply_static_wallpaper_for_monitor(
                                 p,
                                 Path::new(&cfg.cache_directory),
@@ -814,7 +890,7 @@ impl WallpaperEngine {
                         net_rx_kbps: 0.0,
                         net_tx_kbps: 0.0,
                     };
-                    self.ensure_live_host(app, m, payload)?;
+                    self.ensure_live_host(app, m, payload, generation)?;
                     if let Some(custom) = db.get_wallpaper_customization(&req.wallpaper_id)? {
                         self.apply_customization_live(app, &req.wallpaper_id, &custom);
                     }
@@ -834,7 +910,12 @@ impl WallpaperEngine {
                     fps_override: req.custom_spec.as_ref().map(|s| s.fps),
                     volume: req.volume.unwrap_or(cfg.volume),
                 };
-                let _ = db.save_monitor_config(&rec);
+                if let Err(error) = db.save_monitor_config(&rec) {
+                    for (id, previous) in &previous_configs {
+                        guard.configs.insert(id.clone(), previous.clone());
+                    }
+                    return Err(error);
+                }
                 guard.configs.insert(m.id.clone(), rec);
             }
             let _ = db.record_recent(&req.wallpaper_id);
@@ -863,6 +944,7 @@ impl WallpaperEngine {
         app: &AppHandle,
         monitor: &DetectedMonitor,
         payload: LiveHostPayload,
+        generation: u64,
     ) -> VistaraResult<()> {
         let _host_op = self
             .host_op_lock
@@ -911,6 +993,7 @@ impl WallpaperEngine {
                                     video_state: d.video_state,
                                     last_error: d.last_error,
                                     updated_at: chrono::Utc::now().timestamp(),
+                                    generation,
                                 };
                                 guard
                                     .host_diagnostics
@@ -930,7 +1013,7 @@ impl WallpaperEngine {
                         paused: payload.paused,
                         target_fps: payload.fps,
                         playback_speed: 1.0,
-                        generation: 0,
+                        generation,
                         on_diag: make_diag("d3d11-media-foundation"),
                     };
                     match self.d3d11_video.attach_or_update(d3d11_req) {
@@ -961,6 +1044,7 @@ impl WallpaperEngine {
                                     },
                                     last_error: None,
                                     updated_at: chrono::Utc::now().timestamp(),
+                                    generation,
                                 };
                                 guard.host_diagnostics.insert(monitor.id.clone(), initial);
                             }
@@ -985,7 +1069,7 @@ impl WallpaperEngine {
                         paused: payload.paused,
                         target_fps: payload.fps,
                         playback_speed: 1.0,
-                        generation: 0,
+                        generation,
                         on_diag: make_diag("cpu-media-foundation"),
                     };
                     match self.cpu_video.attach_or_update(attach_req) {
@@ -1017,6 +1101,7 @@ impl WallpaperEngine {
                                     },
                                     last_error: None,
                                     updated_at: chrono::Utc::now().timestamp(),
+                                    generation,
                                 };
                                 guard.host_diagnostics.insert(monitor.id.clone(), initial);
                             }
@@ -1603,14 +1688,61 @@ pub fn should_sample_metrics(main_window_visible: bool, has_live_telemetry_consu
 #[cfg(test)]
 mod tests {
     use super::{
-        clear_monitor_wallpaper, custom_live_settings, drain_live_host_state, effective_pause,
-        resolve_auto_pause_reason, should_sample_metrics, LiveHostDiagnostics, WallpaperEngine,
+        clear_monitor_wallpaper, custom_live_settings, diagnostic_ack_matches,
+        drain_live_host_state, effective_pause, resolve_auto_pause_reason, should_sample_metrics,
+        validate_apply_source, LiveHostDiagnostics, WallpaperEngine,
     };
     use crate::{
         config::{AppConfig, CustomQualitySpec, PerformanceProfile, QualityTier},
-        db::Database,
+        db::{Database, MonitorConfigRecord},
         platform::SystemEvent,
     };
+
+    #[test]
+    fn invalid_source_does_not_modify_saved_monitor_config() {
+        let db = Database::open_in_memory().unwrap();
+        let before = MonitorConfigRecord {
+            monitor_id: "m1".into(),
+            active_wallpaper_id: Some("old".into()),
+            active_quality: QualityTier::Q4K,
+            custom_spec: None,
+            fit_mode: "fill".into(),
+            paused: false,
+            fps_override: None,
+            volume: 0.0,
+        };
+        db.save_monitor_config(&before).unwrap();
+        assert!(validate_apply_source(Some("missing-vistara-wallpaper.png"), false).is_err());
+        let saved = db.list_monitor_configs().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].active_wallpaper_id.as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn diagnostic_acknowledgement_requires_matching_generation() {
+        let mut diag = LiveHostDiagnostics {
+            monitor_id: "m1".into(),
+            wallpaper_id: "wp".into(),
+            apply_status: "running".into(),
+            hwnd: Some(1),
+            attached: true,
+            requested_width: 1,
+            requested_height: 1,
+            actual_width: 1,
+            actual_height: 1,
+            requested_fps: 30,
+            actual_fps: 30.0,
+            renderer: "video".into(),
+            video_state: "running".into(),
+            last_error: None,
+            updated_at: 0,
+            generation: 7,
+        };
+        assert!(!diagnostic_ack_matches(&diag, "m1", "wp", 8));
+        assert!(diagnostic_ack_matches(&diag, "m1", "wp", 7));
+        diag.generation = 8;
+        assert!(!diagnostic_ack_matches(&diag, "m1", "wp", 7));
+    }
 
     #[test]
     fn metrics_sampling_requires_visible_window_or_live_consumer() {
@@ -1639,6 +1771,7 @@ mod tests {
             video_state: "error".into(),
             last_error: Some("decode failed".into()),
             updated_at: 1,
+            generation: 3,
         };
         engine.record_host_diagnostics(report);
         let inner = engine.inner.lock().unwrap();

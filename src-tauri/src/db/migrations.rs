@@ -162,6 +162,19 @@ pub fn run_migrations(conn: &Connection) -> VistaraResult<()> {
         )?;
     }
 
+    if current_version < 4 {
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS monitor_previous_wallpapers (
+                monitor_id TEXT PRIMARY KEY,
+                wallpaper_path TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            INSERT INTO schema_migrations (version, applied_at) VALUES (4, strftime('%s', 'now'));
+            "#,
+        )?;
+    }
+
     Ok(())
 }
 
@@ -188,6 +201,6 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
     }
 }

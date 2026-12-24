@@ -256,6 +256,33 @@ pub fn get_current_static_wallpaper_path() -> Option<String> {
     }
 }
 
+pub fn get_monitor_static_wallpaper_path(monitor_rect: (i32, i32, u32, u32)) -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows::get_monitor_static_wallpaper_path(monitor_rect)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = monitor_rect;
+        None
+    }
+}
+
+pub fn restore_monitor_static_wallpaper(
+    monitor_rect: (i32, i32, u32, u32),
+    previous_path: Option<&str>,
+) -> VistaraResult<()> {
+    #[cfg(windows)]
+    {
+        windows::restore_monitor_static_wallpaper(monitor_rect, previous_path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (monitor_rect, previous_path);
+        Ok(())
+    }
+}
+
 pub fn restore_default_static_wallpaper(previous_path: Option<&str>) -> VistaraResult<()> {
     #[cfg(windows)]
     {

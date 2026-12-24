@@ -351,6 +351,39 @@ impl Database {
         Ok(())
     }
 
+    pub fn save_monitor_previous_wallpaper_if_unset(
+        &self,
+        monitor_id: &str,
+        path: &str,
+    ) -> VistaraResult<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute("INSERT OR IGNORE INTO monitor_previous_wallpapers (monitor_id, wallpaper_path, updated_at) VALUES (?1, ?2, ?3)", params![monitor_id, path, Self::now_ts()])?;
+        Ok(())
+    }
+
+    pub fn get_monitor_previous_wallpaper(
+        &self,
+        monitor_id: &str,
+    ) -> VistaraResult<Option<String>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT wallpaper_path FROM monitor_previous_wallpapers WHERE monitor_id = ?1",
+                params![monitor_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn clear_monitor_previous_wallpaper(&self, monitor_id: &str) -> VistaraResult<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "DELETE FROM monitor_previous_wallpapers WHERE monitor_id = ?1",
+            params![monitor_id],
+        )?;
+        Ok(())
+    }
+
     pub fn get_previous_windows_wallpaper(&self) -> VistaraResult<Option<String>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         Ok(conn
@@ -862,6 +895,31 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monitor_previous_wallpapers_are_isolated_and_saved_once() {
+        let db = Database::open_in_memory().unwrap();
+        db.save_monitor_previous_wallpaper_if_unset("A", "a.jpg")
+            .unwrap();
+        db.save_monitor_previous_wallpaper_if_unset("A", "replacement.jpg")
+            .unwrap();
+        db.save_monitor_previous_wallpaper_if_unset("B", "b.jpg")
+            .unwrap();
+        assert_eq!(
+            db.get_monitor_previous_wallpaper("A").unwrap().as_deref(),
+            Some("a.jpg")
+        );
+        assert_eq!(
+            db.get_monitor_previous_wallpaper("B").unwrap().as_deref(),
+            Some("b.jpg")
+        );
+        db.clear_monitor_previous_wallpaper("A").unwrap();
+        assert_eq!(db.get_monitor_previous_wallpaper("A").unwrap(), None);
+        assert_eq!(
+            db.get_monitor_previous_wallpaper("B").unwrap().as_deref(),
+            Some("b.jpg")
+        );
+    }
 
     #[test]
     fn previous_windows_wallpaper_is_persisted_once() {

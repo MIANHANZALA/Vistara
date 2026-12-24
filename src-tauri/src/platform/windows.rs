@@ -314,6 +314,106 @@ pub fn get_current_static_wallpaper_path() -> Option<String> {
     }
 }
 
+pub fn get_monitor_static_wallpaper_path(monitor_rect: (i32, i32, u32, u32)) -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper};
+    let (x, y, width, height) = monitor_rect;
+    unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let result = (|| {
+            let wallpaper =
+                CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_ALL)
+                    .ok()?;
+            for i in 0..wallpaper.GetMonitorDevicePathCount().ok()? {
+                let monitor = wallpaper.GetMonitorDevicePathAt(i).ok()?;
+                let rect = wallpaper.GetMonitorRECT(PCWSTR(monitor.0)).ok()?;
+                if rect.left == x
+                    && rect.top == y
+                    && (rect.right - rect.left) as u32 == width
+                    && (rect.bottom - rect.top) as u32 == height
+                {
+                    let path = wallpaper.GetWallpaper(PCWSTR(monitor.0)).ok()?;
+                    let value = path.to_string().ok();
+                    CoTaskMemFree(Some(path.0 as _));
+                    return value;
+                }
+            }
+            None
+        })();
+        if initialized {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+pub fn restore_monitor_static_wallpaper(
+    monitor_rect: (i32, i32, u32, u32),
+    previous_path: Option<&str>,
+) -> VistaraResult<()> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper};
+    let fallback = std::env::var_os("SystemRoot")
+        .map(|root| Path::new(&root).join("Web\\Wallpaper\\Windows\\img0.jpg"));
+    let path = previous_path
+        .map(Path::new)
+        .filter(|p| p.is_file())
+        .map(|p| p.to_path_buf())
+        .or_else(|| fallback.filter(|p| p.is_file()))
+        .ok_or_else(|| {
+            VistaraError::NotFound("No valid previous or fallback wallpaper file".into())
+        })?;
+    let (x, y, width, height) = monitor_rect;
+    unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let result = (|| -> VistaraResult<()> {
+            let wallpaper =
+                CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_ALL)
+                    .map_err(|e| {
+                        VistaraError::Platform(format!("Create IDesktopWallpaper: {e}"))
+                    })?;
+            for i in 0..wallpaper
+                .GetMonitorDevicePathCount()
+                .map_err(|e| VistaraError::Platform(e.to_string()))?
+            {
+                let monitor = wallpaper
+                    .GetMonitorDevicePathAt(i)
+                    .map_err(|e| VistaraError::Platform(e.to_string()))?;
+                let rect = wallpaper
+                    .GetMonitorRECT(PCWSTR(monitor.0))
+                    .map_err(|e| VistaraError::Platform(e.to_string()))?;
+                if rect.left == x
+                    && rect.top == y
+                    && (rect.right - rect.left) as u32 == width
+                    && (rect.bottom - rect.top) as u32 == height
+                {
+                    let wide = to_wide(&path.to_string_lossy());
+                    wallpaper
+                        .SetWallpaper(PCWSTR(monitor.0), PCWSTR(wide.as_ptr()))
+                        .map_err(|e| {
+                            VistaraError::Platform(format!("SetWallpaper for monitor: {e}"))
+                        })?;
+                    return Ok(());
+                }
+            }
+            Err(VistaraError::NotFound(
+                "Target monitor not found in IDesktopWallpaper".into(),
+            ))
+        })();
+        if initialized {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
 pub fn restore_default_static_wallpaper(previous_path: Option<&str>) -> VistaraResult<()> {
     let fallback = std::env::var_os("SystemRoot")
         .map(|root| Path::new(&root).join("Web\\Wallpaper\\Windows\\img0.jpg"));

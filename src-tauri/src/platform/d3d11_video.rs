@@ -23,7 +23,7 @@ mod win_impl {
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{mpsc, Arc, Condvar, Mutex};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
@@ -262,10 +262,30 @@ float4 PSMain(VSOut i) : SV_Target {
         sampler: ID3D11SamplerState,
         fit_cb: ID3D11Buffer,
         draw_lock: Mutex<()>,
+        active_unpaused_streams: AtomicUsize,
     }
 
     unsafe impl Send for SharedD3D11Context {}
     unsafe impl Sync for SharedD3D11Context {}
+
+    struct ActiveDecodeStream<'a> {
+        ctx: &'a SharedD3D11Context,
+        counted: bool,
+    }
+
+    impl Drop for ActiveDecodeStream<'_> {
+        fn drop(&mut self) {
+            if self.counted
+                && self
+                    .ctx
+                    .active_unpaused_streams
+                    .fetch_sub(1, Ordering::SeqCst)
+                    == 1
+            {
+                self.ctx.trim();
+            }
+        }
+    }
 
     impl SharedD3D11Context {
         fn new() -> VistaraResult<Self> {
@@ -308,6 +328,11 @@ float4 PSMain(VSOut i) : SV_Target {
                 let dxgi_device: IDXGIDevice = device
                     .cast()
                     .map_err(|e| VistaraError::Platform(format!("cast IDXGIDevice: {e}")))?;
+                if let Ok(dxgi_device1) =
+                    device.cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice1>()
+                {
+                    let _ = dxgi_device1.SetMaximumFrameLatency(1);
+                }
                 let adapter = dxgi_device
                     .GetAdapter()
                     .map_err(|e| VistaraError::Platform(format!("GetAdapter: {e}")))?;
@@ -404,6 +429,7 @@ float4 PSMain(VSOut i) : SV_Target {
                     sampler,
                     fit_cb,
                     draw_lock: Mutex::new(()),
+                    active_unpaused_streams: AtomicUsize::new(0),
                 })
             }
         }
@@ -1054,7 +1080,8 @@ float4 PSMain(VSOut i) : SV_Target {
         ctrl: &StreamControl,
         ready_tx: &mut Option<mpsc::SyncSender<Result<(), String>>>,
     ) -> Result<(), String> {
-        let (reader, width, height, color_params, mf_path) = open_hw_source_reader(ctx, path)?;
+        let (initial_reader, mut width, mut height, mut color_params, mf_path) =
+            open_hw_source_reader(ctx, path)?;
         let start_all_paused = ctrl
             .subs
             .lock()
@@ -1065,6 +1092,20 @@ float4 PSMain(VSOut i) : SV_Target {
                 let _ = tx.try_send(Ok(()));
             }
         }
+        let mut reader = if start_all_paused {
+            None
+        } else {
+            Some(initial_reader)
+        };
+        let mut stream_paused = start_all_paused;
+        if !start_all_paused {
+            ctx.active_unpaused_streams.fetch_add(1, Ordering::SeqCst);
+        }
+        let mut activity = ActiveDecodeStream {
+            ctx,
+            counted: !start_all_paused,
+        };
+        let mut last_pts_100ns = 0i64;
         let mut shared_nv12: Option<SharedNv12Surface> = None;
         let mut clock = crate::platform::cpu_video::PlaybackClock::new(0, 1.0, false);
         let mut clock_initialized = false;
@@ -1073,6 +1114,10 @@ float4 PSMain(VSOut i) : SV_Target {
         let mut fps_frames = 0u32;
         let mut measured_fps = 0.0f32;
         let mut reported_first_frame = false;
+        let mut loop_started = Instant::now();
+        let mut loop_count = 0u64;
+        let mut frames_presented = 0u64;
+        let mut frames_skipped = 0u64;
 
         loop {
             if ctrl.stop.load(Ordering::SeqCst) {
@@ -1096,7 +1141,15 @@ float4 PSMain(VSOut i) : SV_Target {
                     drop(guard);
                     clock.set_paused(true);
                     shared_nv12 = None;
-                    // BUG-06: Only release stream-local surface here; never call ctx.trim()
+                    reader = None;
+                    if !stream_paused {
+                        stream_paused = true;
+                        if ctx.active_unpaused_streams.fetch_sub(1, Ordering::SeqCst) == 1 {
+                            ctx.trim();
+                        }
+                        activity.counted = false;
+                    }
+                    // BUG-06: Shared context trims only when every decode stream is paused.
                     // while other streams may still be actively rendering on another monitor.
                     emit_diag_to_subs(ctrl, width, height, 0.0, "paused", None);
                     guard = ctrl.subs.lock().map_err(|_| "stream mutex poisoned")?;
@@ -1111,6 +1164,23 @@ float4 PSMain(VSOut i) : SV_Target {
                     }
                 }
             };
+            if stream_paused {
+                let (reopened, w, h, params, _path) = open_hw_source_reader(ctx, path)?;
+                width = w;
+                height = h;
+                color_params = params;
+                if last_pts_100ns > 0 {
+                    let position = PROPVARIANT::from(last_pts_100ns);
+                    reopened
+                        .SetCurrentPosition(&GUID::zeroed(), &position)
+                        .map_err(|e| format!("SetCurrentPosition(resume): {e}"))?;
+                }
+                reader = Some(reopened);
+                clock_initialized = false;
+                stream_paused = false;
+                ctx.active_unpaused_streams.fetch_add(1, Ordering::SeqCst);
+                activity.counted = true;
+            }
             clock.set_paused(false);
             if (clock.playback_speed - active_speed).abs() > 0.001 {
                 clock.set_speed(active_speed);
@@ -1120,6 +1190,8 @@ float4 PSMain(VSOut i) : SV_Target {
             let mut timestamp_100ns = 0i64;
             let mut sample: Option<IMFSample> = None;
             reader
+                .as_ref()
+                .ok_or("source reader unavailable")?
                 .ReadSample(
                     MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
                     0,
@@ -1133,16 +1205,24 @@ float4 PSMain(VSOut i) : SV_Target {
             if (stream_flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
                 let zero = PROPVARIANT::from(0i64);
                 reader
+                    .as_ref()
+                    .ok_or("source reader unavailable")?
                     .SetCurrentPosition(&GUID::zeroed(), &zero)
                     .map_err(|e| format!("SetCurrentPosition(loop): {e}"))?;
                 clock.reset(0);
                 clock_initialized = false;
+                loop_count += 1;
+                tracing::info!(path = %path.display(), loop_count, frames_presented, frames_skipped, loop_elapsed_seconds = loop_started.elapsed().as_secs_f64(), "D3D11 video loop wrapped");
+                loop_started = Instant::now();
+                frames_presented = 0;
+                frames_skipped = 0;
                 continue;
             }
 
             let Some(sample) = sample else {
                 continue;
             };
+            last_pts_100ns = timestamp_100ns;
 
             // BUG-01: Pace by media PTS vs monotonic clock, decoupled from per-monitor FPS caps.
             if !clock_initialized {
@@ -1182,6 +1262,7 @@ float4 PSMain(VSOut i) : SV_Target {
                 })
                 .unwrap_or_default();
             if targets.is_empty() && reported_first_frame {
+                frames_skipped += 1;
                 continue;
             }
 
@@ -1215,16 +1296,22 @@ float4 PSMain(VSOut i) : SV_Target {
             let surface = shared_nv12
                 .as_ref()
                 .expect("shared nv12 surface initialized");
-            ctx.context.CopySubresourceRegion(
-                &surface.texture,
-                0,
-                0,
-                0,
-                0,
-                &texture,
-                subresource,
-                None,
-            );
+            if !targets.is_empty() {
+                let _draw = ctx
+                    .draw_lock
+                    .lock()
+                    .map_err(|_| "D3D11 draw mutex poisoned")?;
+                ctx.context.CopySubresourceRegion(
+                    &surface.texture,
+                    0,
+                    0,
+                    0,
+                    0,
+                    &texture,
+                    subresource,
+                    None,
+                );
+            }
 
             let mut any_presented = false;
             let mut fatal_present_err: Option<String> = None;
@@ -1249,6 +1336,7 @@ float4 PSMain(VSOut i) : SV_Target {
                 return Err(err);
             }
             if any_presented {
+                frames_presented += 1;
                 if let Some(tx) = ready_tx.take() {
                     let _ = tx.try_send(Ok(()));
                 }
