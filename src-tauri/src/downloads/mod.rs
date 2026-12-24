@@ -118,8 +118,30 @@ pub struct DownloadManager {
     pub client: Client,
     semaphore: Arc<Semaphore>,
     max_concurrent: AtomicUsize,
+    permit_debt: Arc<AtomicUsize>,
+    concurrency_lock: Arc<Mutex<()>>,
     controls: Mutex<HashMap<String, Arc<DownloadControl>>>,
     active_keys: Arc<Mutex<HashSet<String>>>,
+}
+
+struct ConcurrencyPermitGuard<'a> {
+    permit: Option<tokio::sync::SemaphorePermit<'a>>,
+    permit_debt: Arc<AtomicUsize>,
+    lock: Arc<Mutex<()>>,
+}
+
+impl Drop for ConcurrencyPermitGuard<'_> {
+    fn drop(&mut self) {
+        let _g = self.lock.lock().expect("concurrency mutex poisoned");
+        let debt = self.permit_debt.load(Ordering::SeqCst);
+        if debt > 0 {
+            if let Some(permit) = self.permit.take() {
+                permit.forget();
+                self.permit_debt.store(debt - 1, Ordering::SeqCst);
+            }
+        }
+        // Otherwise permit drops normally and returns to semaphore.
+    }
 }
 
 struct ActiveKeyGuard {
@@ -152,6 +174,8 @@ impl DownloadManager {
             client,
             semaphore: Arc::new(Semaphore::new(clamped)),
             max_concurrent: AtomicUsize::new(clamped),
+            permit_debt: Arc::new(AtomicUsize::new(0)),
+            concurrency_lock: Arc::new(Mutex::new(())),
             controls: Mutex::new(HashMap::new()),
             active_keys: Arc::new(Mutex::new(HashSet::new())),
         }
@@ -164,10 +188,37 @@ impl DownloadManager {
     /// Dynamically adjusts the concurrent download limit for subsequent transfers
     /// without aborting in-flight downloads (BUG-37).
     pub fn set_concurrency(&self, limit: usize) {
+        let _g = self
+            .concurrency_lock
+            .lock()
+            .expect("concurrency mutex poisoned");
         let next = limit.clamp(1, 3);
         let prev = self.max_concurrent.swap(next, Ordering::SeqCst);
         if next > prev {
-            self.semaphore.add_permits(next - prev);
+            let mut to_add = next - prev;
+            let debt = self.permit_debt.load(Ordering::SeqCst);
+            let paid = debt.min(to_add);
+            if paid > 0 {
+                self.permit_debt.store(debt - paid, Ordering::SeqCst);
+                to_add -= paid;
+            }
+            if to_add > 0 {
+                self.semaphore.add_permits(to_add);
+            }
+        } else if next < prev {
+            let mut to_reduce = prev - next;
+            while to_reduce > 0 {
+                match self.semaphore.try_acquire() {
+                    Ok(permit) => {
+                        permit.forget();
+                        to_reduce -= 1;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if to_reduce > 0 {
+                self.permit_debt.fetch_add(to_reduce, Ordering::SeqCst);
+            }
         }
     }
 
@@ -244,11 +295,16 @@ impl DownloadManager {
             )));
         }
 
-        let _permit = self
+        let raw_permit = self
             .semaphore
             .acquire()
             .await
             .map_err(|_| VistaraError::Cancelled)?;
+        let _permit = ConcurrencyPermitGuard {
+            permit: Some(raw_permit),
+            permit_debt: Arc::clone(&self.permit_debt),
+            lock: Arc::clone(&self.concurrency_lock),
+        };
 
         fs::create_dir_all(cache_dir)?;
         let safe_id = sanitize_id(wallpaper_id)?;
@@ -611,9 +667,38 @@ mod tests {
     fn dynamic_concurrency_updates_clamped() {
         let dm = DownloadManager::new(1);
         assert_eq!(dm.max_concurrency(), 1);
+        assert_eq!(dm.semaphore.available_permits(), 1);
         dm.set_concurrency(3);
         assert_eq!(dm.max_concurrency(), 3);
+        assert_eq!(dm.semaphore.available_permits(), 3);
         dm.set_concurrency(99);
         assert_eq!(dm.max_concurrency(), 3);
+        assert_eq!(dm.semaphore.available_permits(), 3);
+        // Reduce while idle: permits drop immediately.
+        dm.set_concurrency(1);
+        assert_eq!(dm.max_concurrency(), 1);
+        assert_eq!(dm.semaphore.available_permits(), 1);
+        // Reduce while permits are in-flight: debt is settled on release.
+        dm.set_concurrency(3);
+        let p1 = dm.semaphore.try_acquire().unwrap();
+        let p2 = dm.semaphore.try_acquire().unwrap();
+        let g1 = ConcurrencyPermitGuard {
+            permit: Some(p1),
+            permit_debt: Arc::clone(&dm.permit_debt),
+            lock: Arc::clone(&dm.concurrency_lock),
+        };
+        let g2 = ConcurrencyPermitGuard {
+            permit: Some(p2),
+            permit_debt: Arc::clone(&dm.permit_debt),
+            lock: Arc::clone(&dm.concurrency_lock),
+        };
+        dm.set_concurrency(1); // 1 idle permit forgotten + 1 owed in debt
+        assert_eq!(dm.semaphore.available_permits(), 0);
+        assert_eq!(dm.permit_debt.load(Ordering::SeqCst), 1);
+        drop(g1); // pays off debt
+        assert_eq!(dm.semaphore.available_permits(), 0);
+        assert_eq!(dm.permit_debt.load(Ordering::SeqCst), 0);
+        drop(g2); // returned normally
+        assert_eq!(dm.semaphore.available_permits(), 1);
     }
 }
