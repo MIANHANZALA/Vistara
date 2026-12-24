@@ -962,9 +962,7 @@ impl WallpaperEngine {
                                     last_error: None,
                                     updated_at: chrono::Utc::now().timestamp(),
                                 };
-                                guard
-                                    .host_diagnostics
-                                    .insert(monitor.id.clone(), initial);
+                                guard.host_diagnostics.insert(monitor.id.clone(), initial);
                             }
                             return Ok(());
                         }
@@ -1020,9 +1018,7 @@ impl WallpaperEngine {
                                     last_error: None,
                                     updated_at: chrono::Utc::now().timestamp(),
                                 };
-                                guard
-                                    .host_diagnostics
-                                    .insert(monitor.id.clone(), initial);
+                                guard.host_diagnostics.insert(monitor.id.clone(), initial);
                             }
                             return Ok(());
                         }
@@ -1206,8 +1202,18 @@ impl WallpaperEngine {
                 .collect::<Vec<_>>()
         };
         for (id, payload) in payloads {
-            self.d3d11_video.update_monitor(&id, FitMode::parse(&payload.fit_mode), payload.paused, payload.fps);
-            self.cpu_video.update_monitor(&id, FitMode::parse(&payload.fit_mode), payload.paused, payload.fps);
+            self.d3d11_video.update_monitor(
+                &id,
+                FitMode::parse(&payload.fit_mode),
+                payload.paused,
+                payload.fps,
+            );
+            self.cpu_video.update_monitor(
+                &id,
+                FitMode::parse(&payload.fit_mode),
+                payload.paused,
+                payload.fps,
+            );
             if let Some(win) = app.get_webview_window(&format!("vistara-live-{id}")) {
                 let _ = win.emit("live://update", &payload);
             }
@@ -1341,8 +1347,18 @@ impl WallpaperEngine {
         };
 
         for (monitor_id, payload) in payloads {
-            self.d3d11_video.update_monitor(&monitor_id, FitMode::parse(&payload.fit_mode), payload.paused, payload.fps);
-            self.cpu_video.update_monitor(&monitor_id, FitMode::parse(&payload.fit_mode), payload.paused, payload.fps);
+            self.d3d11_video.update_monitor(
+                &monitor_id,
+                FitMode::parse(&payload.fit_mode),
+                payload.paused,
+                payload.fps,
+            );
+            self.cpu_video.update_monitor(
+                &monitor_id,
+                FitMode::parse(&payload.fit_mode),
+                payload.paused,
+                payload.fps,
+            );
             let label = format!("vistara-live-{monitor_id}");
             if let Some(win) = app.get_webview_window(&label) {
                 let _ = win.emit("live://update", &payload);
@@ -1376,8 +1392,18 @@ impl WallpaperEngine {
         if let Some(win) = win {
             let _ = win.emit("live://update", &payload);
         }
-        self.d3d11_video.update_monitor(monitor_id, FitMode::parse(&payload.fit_mode), payload.paused, payload.fps);
-        self.cpu_video.update_monitor(monitor_id, FitMode::parse(&payload.fit_mode), payload.paused, payload.fps);
+        self.d3d11_video.update_monitor(
+            monitor_id,
+            FitMode::parse(&payload.fit_mode),
+            payload.paused,
+            payload.fps,
+        );
+        self.cpu_video.update_monitor(
+            monitor_id,
+            FitMode::parse(&payload.fit_mode),
+            payload.paused,
+            payload.fps,
+        );
     }
 
     pub fn reconcile_monitors_and_workerw(&self, app: &AppHandle, db: &Database) -> bool {
@@ -1493,7 +1519,7 @@ impl WallpaperEngine {
                                     "CPU video host reattach failed; removing for recovery"
                                 );
                                 self.d3d11_video.remove_host(&monitor.id);
-        self.cpu_video.remove_host(&monitor.id);
+                                self.cpu_video.remove_host(&monitor.id);
                                 false
                             }
                         }

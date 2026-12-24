@@ -18,7 +18,8 @@ use crate::db::{
 };
 use crate::downloads::{make_cache_key, DownloadManager};
 use crate::engine::{
-    ApplyWallpaperRequest, EngineStatus, LiveHostDiagnostics, MonitorView, RuntimeDiagnostics, SystemMetrics, WallpaperEngine,
+    ApplyWallpaperRequest, EngineStatus, LiveHostDiagnostics, MonitorView, RuntimeDiagnostics,
+    SystemMetrics, WallpaperEngine,
 };
 use crate::platform::{self, FitMode};
 use crate::playlists::pick_next_playlist_item;
@@ -197,9 +198,7 @@ pub fn refresh_monitors(
 ) -> Result<Vec<MonitorView>, String> {
     // BUG-26: Route manual monitor refresh through the same reconciliation pipeline
     // used by automatic topology/WorkerW recovery.
-    let _ = state
-        .engine
-        .reconcile_monitors_and_workerw(&app, &state.db);
+    let _ = state.engine.reconcile_monitors_and_workerw(&app, &state.db);
     let mut guard = state
         .engine
         .inner
@@ -221,13 +220,21 @@ pub async fn apply_wallpaper(
         .clone();
     state
         .engine
-        .apply_and_verify(&app, &state.db, &cfg, request).await
+        .apply_and_verify(&app, &state.db, &cfg, request)
+        .await
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn remove_wallpaper(app: AppHandle, state: State<'_, AppState>, monitor_id: Option<String>) -> Result<EngineStatus, String> {
-    state.engine.remove_wallpaper(&app, &state.db, monitor_id.as_deref()).map_err(|e| e.to_string())
+pub fn remove_wallpaper(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    monitor_id: Option<String>,
+) -> Result<EngineStatus, String> {
+    state
+        .engine
+        .remove_wallpaper(&app, &state.db, monitor_id.as_deref())
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -765,7 +772,9 @@ pub fn save_settings(
     // BUG-34: Scope asset protocol access to user-selected external cache directory.
     let cache_path = std::path::PathBuf::from(&settings.cache_directory);
     if cache_path.is_dir() {
-        let _ = app.asset_protocol_scope().allow_directory(&cache_path, true);
+        let _ = app
+            .asset_protocol_scope()
+            .allow_directory(&cache_path, true);
     }
     state.engine.apply_settings_live(&app, &settings);
     Ok(settings)
@@ -825,16 +834,12 @@ pub async fn advance_active_playlist(
         .clone();
     let catalog = curated_open_wallpapers();
     if let Some(wp) = catalog.into_iter().find(|w| w.id == next_id) {
-        let cached_path = state
-            .db
-            .list_cache_entries()
-            .ok()
-            .and_then(|entries| {
-                entries
-                    .into_iter()
-                    .find(|e| e.wallpaper_id == wp.id && Path::new(&e.file_path).is_file())
-                    .map(|e| e.file_path)
-            });
+        let cached_path = state.db.list_cache_entries().ok().and_then(|entries| {
+            entries
+                .into_iter()
+                .find(|e| e.wallpaper_id == wp.id && Path::new(&e.file_path).is_file())
+                .map(|e| e.file_path)
+        });
         let req = ApplyWallpaperRequest {
             wallpaper_id: wp.id,
             monitor_id: None,

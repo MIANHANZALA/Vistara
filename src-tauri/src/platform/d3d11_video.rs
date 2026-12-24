@@ -32,20 +32,20 @@ mod win_impl {
     use windows::Win32::Foundation::HWND as WIN_HWND;
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::{
-        ID3DBlob, D3D11_SRV_DIMENSION_TEXTURE2D, D3D_DRIVER_TYPE_HARDWARE,
-        D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+        ID3DBlob, D3D11_SRV_DIMENSION_TEXTURE2D, D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0,
+        D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
     };
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
         ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
         ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER,
         D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-        D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD,
-        D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC,
-        D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV,
+        D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
+        D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV,
         D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT,
-        D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, D3D11_CPU_ACCESS_WRITE,
+        D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
     };
     use windows::Win32::Graphics::DirectComposition::{
         DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -85,7 +85,12 @@ mod win_impl {
     use crate::platform::{windows as win_plat, FitMode};
 
     const CLASS_NAME: &str = "VistaraD3D11LiveHost";
-    const BG_COLOR: [f32; 4] = [0x0B as f32 / 255.0, 0x0E as f32 / 255.0, 0x14 as f32 / 255.0, 1.0];
+    const BG_COLOR: [f32; 4] = [
+        0x0B as f32 / 255.0,
+        0x0E as f32 / 255.0,
+        0x14 as f32 / 255.0,
+        1.0,
+    ];
 
     const NV12_HLSL: &str = r#"
 cbuffer FitParams : register(b0) {
@@ -306,14 +311,15 @@ float4 PSMain(VSOut i) : SV_Target {
                 let adapter = dxgi_device
                     .GetAdapter()
                     .map_err(|e| VistaraError::Platform(format!("GetAdapter: {e}")))?;
-                let dxgi_factory: IDXGIFactory2 = adapter
-                    .GetParent()
-                    .map_err(|e| VistaraError::Platform(format!("GetParent(IDXGIFactory2): {e}")))?;
+                let dxgi_factory: IDXGIFactory2 = adapter.GetParent().map_err(|e| {
+                    VistaraError::Platform(format!("GetParent(IDXGIFactory2): {e}"))
+                })?;
 
                 let mut reset_token = 0u32;
                 let mut dxgi_manager: Option<IMFDXGIDeviceManager> = None;
-                MFCreateDXGIDeviceManager(&mut reset_token, &mut dxgi_manager)
-                    .map_err(|e| VistaraError::Platform(format!("MFCreateDXGIDeviceManager: {e}")))?;
+                MFCreateDXGIDeviceManager(&mut reset_token, &mut dxgi_manager).map_err(|e| {
+                    VistaraError::Platform(format!("MFCreateDXGIDeviceManager: {e}"))
+                })?;
                 let dxgi_manager = dxgi_manager.ok_or_else(|| {
                     VistaraError::Platform("MFCreateDXGIDeviceManager returned null".into())
                 })?;
@@ -322,7 +328,9 @@ float4 PSMain(VSOut i) : SV_Target {
                     .map_err(|e| VistaraError::Platform(format!("ResetDevice: {e}")))?;
 
                 let dcomp_device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)
-                    .map_err(|e| VistaraError::Platform(format!("DCompositionCreateDevice: {e}")))?;
+                    .map_err(|e| {
+                        VistaraError::Platform(format!("DCompositionCreateDevice: {e}"))
+                    })?;
 
                 let vs_blob = compile_shader(NV12_HLSL, s!("VSMain"), s!("vs_5_0"))?;
                 let ps_blob = compile_shader(NV12_HLSL, s!("PSMain"), s!("ps_5_0"))?;
@@ -602,8 +610,13 @@ float4 PSMain(VSOut i) : SV_Target {
         ) -> Result<(), String> {
             let dst_w = self.width;
             let dst_h = self.height;
-            let (src_r, dst_r) =
-                compute_fit_rects(src_w as i32, src_h as i32, dst_w as i32, dst_h as i32, fit_mode);
+            let (src_r, dst_r) = compute_fit_rects(
+                src_w as i32,
+                src_h as i32,
+                dst_w as i32,
+                dst_h as i32,
+                fit_mode,
+            );
 
             let tex_w = surface.width.max(1) as f32;
             let tex_h = surface.height.max(1) as f32;
@@ -638,7 +651,13 @@ float4 PSMain(VSOut i) : SV_Target {
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 self.ctx
                     .context
-                    .Map(&self.ctx.fit_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                    .Map(
+                        &self.ctx.fit_cb,
+                        0,
+                        D3D11_MAP_WRITE_DISCARD,
+                        0,
+                        Some(&mut mapped),
+                    )
                     .map_err(|e| format!("Map(fit_cb): {e}"))?;
                 std::ptr::copy_nonoverlapping(&fit, mapped.pData as *mut FitParams, 1);
                 self.ctx.context.Unmap(&self.ctx.fit_cb, 0);
@@ -991,7 +1010,11 @@ float4 PSMain(VSOut i) : SV_Target {
             .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
             .map_err(|e| format!("SetGUID(NV12): {e}"))?;
         reader
-            .SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &out_type)
+            .SetCurrentMediaType(
+                MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                None,
+                &out_type,
+            )
             .map_err(|e| format!("SetCurrentMediaType(NV12): {e}"))?;
 
         let actual_type = reader
@@ -1006,7 +1029,9 @@ float4 PSMain(VSOut i) : SV_Target {
             return Err("Hardware decoder reported zero dimensions".into());
         }
         let yuv_matrix = actual_type.GetUINT32(&MF_MT_YUV_MATRIX).unwrap_or(1);
-        let nominal_range = actual_type.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).unwrap_or(2);
+        let nominal_range = actual_type
+            .GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE)
+            .unwrap_or(2);
         let transfer_fn = actual_type.GetUINT32(&MF_MT_TRANSFER_FUNCTION).unwrap_or(0);
         let color_params = resolve_color_params(yuv_matrix, nominal_range, transfer_fn)?;
         Ok((reader, width, height, color_params, mf_path))
@@ -1187,9 +1212,19 @@ float4 PSMain(VSOut i) : SV_Target {
                 }
                 shared_nv12 = Some(created?);
             }
-            let surface = shared_nv12.as_ref().expect("shared nv12 surface initialized");
-            ctx.context
-                .CopySubresourceRegion(&surface.texture, 0, 0, 0, 0, &texture, subresource, None);
+            let surface = shared_nv12
+                .as_ref()
+                .expect("shared nv12 surface initialized");
+            ctx.context.CopySubresourceRegion(
+                &surface.texture,
+                0,
+                0,
+                0,
+                0,
+                &texture,
+                subresource,
+                None,
+            );
 
             let mut any_presented = false;
             let mut fatal_present_err: Option<String> = None;
@@ -1340,7 +1375,11 @@ float4 PSMain(VSOut i) : SV_Target {
                     .map(|s| s.is_alive())
                     .unwrap_or(false);
                 if old_key != stream_key || !existing_alive {
-                    Self::unsubscribe_and_maybe_stop(&mut inner_ref.streams, &old_key, req.monitor_id);
+                    Self::unsubscribe_and_maybe_stop(
+                        &mut inner_ref.streams,
+                        &old_key,
+                        req.monitor_id,
+                    );
                     entry.stream_key = stream_key.clone();
                     Self::subscribe_or_spawn(
                         &ctx,
@@ -1377,13 +1416,8 @@ float4 PSMain(VSOut i) : SV_Target {
                 }
                 hwnd
             } else {
-                let host = D3D11WindowHost::spawn(
-                    Arc::clone(&ctx),
-                    req.x,
-                    req.y,
-                    req.width,
-                    req.height,
-                )?;
+                let host =
+                    D3D11WindowHost::spawn(Arc::clone(&ctx), req.x, req.y, req.width, req.height)?;
                 let hwnd = host.hwnd;
                 let presenter = Arc::clone(&host.presenter);
                 if let Err(err) = Self::subscribe_or_spawn(
@@ -1483,14 +1517,7 @@ float4 PSMain(VSOut i) : SV_Target {
                 .unwrap_or(false)
         }
 
-        pub fn reposition_host(
-            &self,
-            monitor_id: &str,
-            x: i32,
-            y: i32,
-            width: u32,
-            height: u32,
-        ) {
+        pub fn reposition_host(&self, monitor_id: &str, x: i32, y: i32, width: u32, height: u32) {
             if let Ok(inner) = self.inner.lock() {
                 if let Some(entry) = inner.monitors.get(monitor_id) {
                     let _ = win_plat::reposition_live_hwnd(entry.host.hwnd, x, y, width, height);
@@ -1686,7 +1713,8 @@ float4 PSMain(VSOut i) : SV_Target {
 
             let res = (|| -> Result<(u32, u32, u32), String> {
                 let ctx = SharedD3D11Context::new().map_err(|e| e.to_string())?;
-                let (reader, w, h, _color_params, mf_path) = open_hw_source_reader(&ctx, video_path)?;
+                let (reader, w, h, _color_params, mf_path) =
+                    open_hw_source_reader(&ctx, video_path)?;
                 let mut stream_flags = 0u32;
                 let mut sample: Option<IMFSample> = None;
                 reader
@@ -1808,16 +1836,28 @@ mod tests {
         assert_eq!(bt2020_lim[0], 2.0);
         assert_eq!(bt2020_lim[1], 0.0);
 
-        assert!(win_impl::resolve_color_params(4, 2, 16).is_err(), "PQ HDR rejected");
-        assert!(win_impl::resolve_color_params(4, 2, 18).is_err(), "HLG HDR rejected");
+        assert!(
+            win_impl::resolve_color_params(4, 2, 16).is_err(),
+            "PQ HDR rejected"
+        );
+        assert!(
+            win_impl::resolve_color_params(4, 2, 18).is_err(),
+            "HLG HDR rejected"
+        );
     }
 
     #[cfg(windows)]
     #[test]
     fn detects_dxgi_device_lost_errors() {
-        assert!(win_impl::is_dxgi_device_lost_error("SwapChain::Present: Err(0x887A0005)"));
-        assert!(win_impl::is_dxgi_device_lost_error("DXGI_ERROR_DEVICE_RESET (0x887A0007)"));
-        assert!(!win_impl::is_dxgi_device_lost_error("ReadSample: transient error"));
+        assert!(win_impl::is_dxgi_device_lost_error(
+            "SwapChain::Present: Err(0x887A0005)"
+        ));
+        assert!(win_impl::is_dxgi_device_lost_error(
+            "DXGI_ERROR_DEVICE_RESET (0x887A0007)"
+        ));
+        assert!(!win_impl::is_dxgi_device_lost_error(
+            "ReadSample: transient error"
+        ));
     }
 
     #[test]

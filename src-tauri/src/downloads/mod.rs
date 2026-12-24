@@ -657,7 +657,10 @@ mod tests {
 
     #[test]
     fn parses_content_range_headers_strictly() {
-        assert_eq!(parse_content_range_start("bytes 1024-2047/4096"), Some((1024, Some(4096))));
+        assert_eq!(
+            parse_content_range_start("bytes 1024-2047/4096"),
+            Some((1024, Some(4096)))
+        );
         assert_eq!(parse_content_range_start("bytes 0-99/*"), Some((0, None)));
         assert_eq!(parse_content_range_start("items 0-9/10"), None);
         assert_eq!(parse_content_range_start("invalid"), None);

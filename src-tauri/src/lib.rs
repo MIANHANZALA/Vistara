@@ -200,7 +200,8 @@ pub fn run() {
                 "Failed to open SQLite database; backed up original file and attempting recovery"
             );
             Arc::new(
-                Database::open(&db_path).expect("failed to recover Vistara SQLite database on disk"),
+                Database::open(&db_path)
+                    .expect("failed to recover Vistara SQLite database on disk"),
             )
         }
     };

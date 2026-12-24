@@ -62,19 +62,38 @@ pub struct PlaybackClock {
 
 impl PlaybackClock {
     pub fn new(base_media_pts_100ns: i64, playback_speed: f32, paused: bool) -> Self {
-        Self { base_media_pts_100ns, anchor: std::time::Instant::now(), playback_speed: playback_speed.clamp(0.25, 4.0), paused }
-    }
-    pub fn media_pts_100ns(&self) -> i64 {
-        if self.paused { self.base_media_pts_100ns } else {
-            self.base_media_pts_100ns.saturating_add((self.anchor.elapsed().as_secs_f64() * 10_000_000.0 * self.playback_speed as f64) as i64)
+        Self {
+            base_media_pts_100ns,
+            anchor: std::time::Instant::now(),
+            playback_speed: playback_speed.clamp(0.25, 4.0),
+            paused,
         }
     }
-    pub fn reset(&mut self, pts: i64) { self.base_media_pts_100ns = pts; self.anchor = std::time::Instant::now(); }
+    pub fn media_pts_100ns(&self) -> i64 {
+        if self.paused {
+            self.base_media_pts_100ns
+        } else {
+            self.base_media_pts_100ns.saturating_add(
+                (self.anchor.elapsed().as_secs_f64() * 10_000_000.0 * self.playback_speed as f64)
+                    as i64,
+            )
+        }
+    }
+    pub fn reset(&mut self, pts: i64) {
+        self.base_media_pts_100ns = pts;
+        self.anchor = std::time::Instant::now();
+    }
     pub fn set_paused(&mut self, paused: bool) {
-        if paused != self.paused { self.base_media_pts_100ns = self.media_pts_100ns(); self.anchor = std::time::Instant::now(); self.paused = paused; }
+        if paused != self.paused {
+            self.base_media_pts_100ns = self.media_pts_100ns();
+            self.anchor = std::time::Instant::now();
+            self.paused = paused;
+        }
     }
     pub fn set_speed(&mut self, speed: f32) {
-        self.base_media_pts_100ns = self.media_pts_100ns(); self.anchor = std::time::Instant::now(); self.playback_speed = speed.clamp(0.25, 4.0);
+        self.base_media_pts_100ns = self.media_pts_100ns();
+        self.anchor = std::time::Instant::now();
+        self.playback_speed = speed.clamp(0.25, 4.0);
     }
 }
 
@@ -758,7 +777,11 @@ mod win_impl {
             .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
             .map_err(|e| format!("SetGUID(RGB32): {e}"))?;
         reader
-            .SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &out_type)
+            .SetCurrentMediaType(
+                MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                None,
+                &out_type,
+            )
             .map_err(|e| format!("SetCurrentMediaType(RGB32): {e}"))?;
 
         let actual_type = reader
@@ -1036,7 +1059,10 @@ mod win_impl {
         }
 
         pub fn attach_or_update(&self, req: CpuVideoAttachRequest<'_>) -> VistaraResult<isize> {
-            let canonical = req.path.canonicalize().unwrap_or_else(|_| req.path.to_path_buf());
+            let canonical = req
+                .path
+                .canonicalize()
+                .unwrap_or_else(|_| req.path.to_path_buf());
             let mut state = self.inner.lock().expect("cpu_video mutex poisoned");
 
             // Evict dead/exited streams (BUG-07) before deciding whether to reuse.
@@ -1088,7 +1114,11 @@ mod win_impl {
 
             // BUG-25: always unsubscribe old stream when replacing an invalid or changed host.
             if let Some(old) = state.hosts.remove(req.monitor_id) {
-                Self::unsubscribe_and_maybe_stop(&mut state.streams, &old.stream_key, req.monitor_id);
+                Self::unsubscribe_and_maybe_stop(
+                    &mut state.streams,
+                    &old.stream_key,
+                    req.monitor_id,
+                );
                 old.host.shutdown();
             }
 
@@ -1110,7 +1140,9 @@ mod win_impl {
                 let spawned = Arc::new(
                     SharedDecodeStream::spawn(canonical.clone()).map_err(VistaraError::Platform)?,
                 );
-                state.streams.insert(canonical.clone(), Arc::clone(&spawned));
+                state
+                    .streams
+                    .insert(canonical.clone(), Arc::clone(&spawned));
                 spawned
             };
 
@@ -1274,9 +1306,9 @@ mod win_impl {
             width: u32,
             height: u32,
         ) -> VistaraResult<isize> {
-            let hwnd = self
-                .host_hwnd(monitor_id)
-                .ok_or_else(|| VistaraError::NotFound(format!("CPU host not found: {monitor_id}")))?;
+            let hwnd = self.host_hwnd(monitor_id).ok_or_else(|| {
+                VistaraError::NotFound(format!("CPU host not found: {monitor_id}"))
+            })?;
             win_plat::attach_window_to_desktop(hwnd, x, y, width, height)?;
             Ok(hwnd)
         }
@@ -1389,24 +1421,81 @@ mod tests {
     #[test]
     fn compute_fit_rects_handles_all_modes() {
         let (src, dst) = compute_fit_rects(1920, 1080, 2560, 1600, FitMode::Fill);
-        assert_eq!(dst, PixelRect { x: 0, y: 0, w: 2560, h: 1600 });
+        assert_eq!(
+            dst,
+            PixelRect {
+                x: 0,
+                y: 0,
+                w: 2560,
+                h: 1600
+            }
+        );
         assert!(src.w < 1920 && src.h == 1080 && src.x > 0);
 
         let (src_fit, dst_fit) = compute_fit_rects(1920, 1080, 2560, 1600, FitMode::Fit);
-        assert_eq!(src_fit, PixelRect { x: 0, y: 0, w: 1920, h: 1080 });
+        assert_eq!(
+            src_fit,
+            PixelRect {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080
+            }
+        );
         assert_eq!(dst_fit.w, 2560);
         assert!(dst_fit.h < 1600 && dst_fit.y > 0);
 
-        let (src_stretch, dst_stretch) = compute_fit_rects(1920, 1080, 2560, 1600, FitMode::Stretch);
-        assert_eq!(src_stretch, PixelRect { x: 0, y: 0, w: 1920, h: 1080 });
-        assert_eq!(dst_stretch, PixelRect { x: 0, y: 0, w: 2560, h: 1600 });
+        let (src_stretch, dst_stretch) =
+            compute_fit_rects(1920, 1080, 2560, 1600, FitMode::Stretch);
+        assert_eq!(
+            src_stretch,
+            PixelRect {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080
+            }
+        );
+        assert_eq!(
+            dst_stretch,
+            PixelRect {
+                x: 0,
+                y: 0,
+                w: 2560,
+                h: 1600
+            }
+        );
 
         let (_src_span, dst_span) = compute_fit_rects(1920, 1080, 4480, 1600, FitMode::Span);
-        assert_eq!(dst_span, PixelRect { x: 0, y: 0, w: 4480, h: 1600 });
+        assert_eq!(
+            dst_span,
+            PixelRect {
+                x: 0,
+                y: 0,
+                w: 4480,
+                h: 1600
+            }
+        );
 
         let (src_c, dst_c) = compute_fit_rects(1920, 1080, 2560, 1600, FitMode::Center);
-        assert_eq!(src_c, PixelRect { x: 0, y: 0, w: 1920, h: 1080 });
-        assert_eq!(dst_c, PixelRect { x: 320, y: 260, w: 1920, h: 1080 });
+        assert_eq!(
+            src_c,
+            PixelRect {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080
+            }
+        );
+        assert_eq!(
+            dst_c,
+            PixelRect {
+                x: 320,
+                y: 260,
+                w: 1920,
+                h: 1080
+            }
+        );
     }
 
     #[test]
