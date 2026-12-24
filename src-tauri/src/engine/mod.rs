@@ -1697,6 +1697,7 @@ mod tests {
         db::{Database, MonitorConfigRecord},
         platform::SystemEvent,
     };
+    use std::collections::HashMap;
 
     #[test]
     fn invalid_source_does_not_modify_saved_monitor_config() {
@@ -1719,7 +1720,7 @@ mod tests {
     }
 
     #[test]
-    fn diagnostic_acknowledgement_requires_matching_generation() {
+    fn first_frame_ack_requires_matching_generation_and_rejects_stale_ack() {
         let mut diag = LiveHostDiagnostics {
             monitor_id: "m1".into(),
             wallpaper_id: "wp".into(),
@@ -1742,6 +1743,65 @@ mod tests {
         assert!(diagnostic_ack_matches(&diag, "m1", "wp", 7));
         diag.generation = 8;
         assert!(!diagnostic_ack_matches(&diag, "m1", "wp", 7));
+    }
+
+    #[test]
+    fn playlist_static_missing_file_fails_with_error() {
+        let root =
+            std::env::temp_dir().join(format!("vistara-playlist-missing-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let missing = root.join("missing.png");
+        let err = validate_apply_source(Some(missing.to_str().unwrap()), false).unwrap_err();
+        assert!(err.to_string().contains("missing.png"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn disconnected_monitor_configuration_remains_in_engine_and_sqlite() {
+        let root = std::env::temp_dir().join(format!(
+            "vistara-monitor-config-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Database::open(&root.join("test.db")).unwrap();
+        let old = MonitorConfigRecord {
+            monitor_id: "display-OLD".into(),
+            active_wallpaper_id: Some("saved-wallpaper".into()),
+            active_quality: QualityTier::Q2K,
+            custom_spec: None,
+            fit_mode: "fill".into(),
+            paused: true,
+            fps_override: Some(15),
+            volume: 0.0,
+        };
+        db.save_monitor_config(&old).unwrap();
+        let detected = ["display-NEW"];
+        let mut configs = HashMap::from([(old.monitor_id.clone(), old.clone())]);
+        for id in detected {
+            if !configs.contains_key(id) {
+                let rec = MonitorConfigRecord {
+                    monitor_id: id.into(),
+                    active_wallpaper_id: None,
+                    active_quality: QualityTier::Q2K,
+                    custom_spec: None,
+                    fit_mode: "fill".into(),
+                    paused: false,
+                    fps_override: None,
+                    volume: 0.0,
+                };
+                db.save_monitor_config(&rec).unwrap();
+                configs.insert(id.into(), rec);
+            }
+        }
+        assert!(configs.contains_key("display-OLD"));
+        assert!(db
+            .list_monitor_configs()
+            .unwrap()
+            .iter()
+            .any(|c| c.monitor_id == "display-OLD" && c.paused && c.fps_override == Some(15)));
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

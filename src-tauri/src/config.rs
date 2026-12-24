@@ -227,6 +227,18 @@ mod tests {
     }
 
     #[test]
+    fn selected_external_cache_path_is_preserved_and_scoped() {
+        let root =
+            std::env::temp_dir().join(format!("vistara-external-cache-{}", std::process::id()));
+        let external = root.join("user-selected-cache");
+        let mut cfg = AppConfig::default_with_dirs(&root);
+        cfg.cache_directory = external.to_string_lossy().into_owned();
+        assert_eq!(Path::new(&cfg.cache_directory), external.as_path());
+        assert!(safe_join(&external, "asset.png").is_ok());
+        assert!(safe_join(&external, "../outside.png").is_err());
+    }
+
+    #[test]
     fn effective_engine_config_applies_profile_limits() {
         let mut cfg = AppConfig::default_with_dirs(Path::new("cache"));
         cfg.fps_cap = 120;

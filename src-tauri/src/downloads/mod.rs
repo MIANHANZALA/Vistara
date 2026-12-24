@@ -598,6 +598,144 @@ impl DownloadManager {
 mod tests {
     use super::*;
 
+    async fn disposable_http_response(
+        status: u16,
+        headers: &'static str,
+        body: Vec<u8>,
+        requests: usize,
+    ) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for request_index in 0..requests {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = vec![0u8; 2048];
+                let n = socket.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..n]);
+                let _range_was_sent = request.to_ascii_lowercase().contains("range: bytes=");
+                let (reply_status, reply_headers) = if request_index == 0 {
+                    (status, headers)
+                } else {
+                    (200, "")
+                };
+                let reason = match reply_status {
+                    200 => "OK",
+                    206 => "Partial Content",
+                    416 => "Range Not Satisfiable",
+                    _ => "Error",
+                };
+                let response = format!("HTTP/1.1 {reply_status} {reason}\r\nContent-Length: {}\r\n{reply_headers}Connection: close\r\n\r\n", body.len());
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.write_all(&body).await.unwrap();
+            }
+        });
+        format!("http://{addr}/asset")
+    }
+
+    async fn run_http_download(
+        status: u16,
+        headers: &'static str,
+        body: Vec<u8>,
+        seed: Option<Vec<u8>>,
+        requests: usize,
+    ) -> VistaraResult<CacheEntryRecord> {
+        let root = std::env::temp_dir().join(format!(
+            "vistara-dl-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let url = disposable_http_response(status, headers, body, requests).await;
+        let cache_key = make_cache_key("fault-test", QualityTier::Q2K, None);
+        let part = root.join(part_file_name_for_key("fault-test", &cache_key));
+        if let Some(prefix) = seed {
+            fs::write(part, prefix).unwrap();
+        }
+        let dm = DownloadManager::new(1);
+        let ctrl = Arc::new(DownloadControl {
+            paused: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+        });
+        let result = dm
+            .download_to_cache(
+                &db,
+                &root,
+                "fault-download",
+                "fault-test",
+                QualityTier::Q2K,
+                None,
+                "monitor-test",
+                &url,
+                ctrl,
+                |_| {},
+            )
+            .await;
+        if let Ok(entry) = &result {
+            let rows = db.list_cache_entries().unwrap();
+            assert!(rows
+                .iter()
+                .any(|row| row.cache_key == entry.cache_key && row.sha256 == entry.sha256));
+            assert_eq!(fs::read(&entry.file_path).unwrap(), PNG);
+        }
+        drop(db);
+        let _ = fs::remove_dir_all(root);
+        result
+    }
+
+    const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 13, 10, 26, 10];
+
+    #[tokio::test]
+    async fn download_to_cache_http_200_persists_sha256_and_cache_entry() {
+        let entry = run_http_download(200, "", PNG.to_vec(), None, 1)
+            .await
+            .unwrap();
+        assert_eq!(entry.sha256, hex::encode(Sha256::digest(PNG)));
+    }
+
+    #[tokio::test]
+    async fn download_to_cache_http_206_resumes_matching_range() {
+        let entry = run_http_download(
+            206,
+            "Content-Range: bytes 4-7/8\r\n",
+            PNG[4..].to_vec(),
+            Some(PNG[..4].to_vec()),
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(entry.size_bytes, 8);
+    }
+
+    #[tokio::test]
+    async fn download_to_cache_http_206_mismatch_discards_partial_and_retries_cleanly() {
+        let entry = run_http_download(
+            206,
+            "Content-Range: bytes 3-7/8\r\n",
+            PNG.to_vec(),
+            Some(PNG[..4].to_vec()),
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(entry.size_bytes, 8);
+    }
+
+    #[tokio::test]
+    async fn download_to_cache_http_416_discards_partial_and_retries_cleanly() {
+        let entry = run_http_download(
+            416,
+            "Content-Range: bytes */8\r\n",
+            PNG.to_vec(),
+            Some(PNG[..4].to_vec()),
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(entry.size_bytes, 8);
+    }
+
     #[test]
     fn magic_byte_detection_works_and_rejects_executables() {
         assert_eq!(

@@ -195,6 +195,10 @@ pub fn compute_frame_interval(fps: u32) -> Duration {
     Duration::from_secs_f64(1.0 / f64::from(fps.clamp(15, 144)))
 }
 
+pub(crate) fn unsubscribe_matching<T>(subs: &mut Vec<T>, matches_monitor: impl Fn(&T) -> bool) {
+    subs.retain(|subscriber| !matches_monitor(subscriber));
+}
+
 pub fn is_mf_video_candidate(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -293,8 +297,8 @@ mod win_impl {
     };
 
     use super::{
-        compute_fit_rects, compute_frame_interval, CpuVideoAttachRequest, CpuVideoDiagnostics,
-        DecodedFrame, DiagCallback,
+        compute_fit_rects, compute_frame_interval, unsubscribe_matching, CpuVideoAttachRequest,
+        CpuVideoDiagnostics, DecodedFrame, DiagCallback,
     };
     use crate::error::{VistaraError, VistaraResult};
     use crate::platform::{windows as win_plat, FitMode};
@@ -1151,7 +1155,7 @@ mod win_impl {
             let paint_state = Arc::clone(&host.paint_state);
 
             if let Ok(mut subs) = stream.control.subs.lock() {
-                subs.retain(|s| s.monitor_id != req.monitor_id);
+                unsubscribe_matching(&mut subs, |s| s.monitor_id == req.monitor_id);
                 subs.push(StreamSubscriber {
                     generation: req.generation,
                     monitor_id: req.monitor_id.to_string(),
@@ -1194,7 +1198,7 @@ mod win_impl {
                     .subs
                     .lock()
                     .map(|mut subs| {
-                        subs.retain(|s| s.monitor_id != monitor_id);
+                        unsubscribe_matching(&mut subs, |s| s.monitor_id == monitor_id);
                         subs.is_empty()
                     })
                     .unwrap_or(true);
@@ -1543,5 +1547,27 @@ mod tests {
         assert_eq!(s2.count, 3);
         assert!(s2.any_unpaused);
         assert_eq!(s2.max_fps, 45);
+    }
+
+    #[test]
+    fn shared_subscribers_keep_pause_isolation_and_fastest_active_pacing() {
+        let monitors = [(true, 15u32), (false, 60u32)];
+        let summary = summarize_subscribers(monitors.iter().map(|(p, f)| (p, f)));
+        assert_eq!(summary.count, 2);
+        assert!(summary.any_unpaused);
+        assert_eq!(summary.max_fps, 60);
+        assert_eq!(
+            compute_frame_interval(summary.max_fps),
+            std::time::Duration::from_nanos(16_666_667)
+        );
+        let paused = [(true, 15u32), (true, 60u32)];
+        assert!(!summarize_subscribers(paused.iter().map(|(p, f)| (p, f))).any_unpaused);
+    }
+
+    #[test]
+    fn replacing_invalid_host_unsubscribes_old_stream_subscriber() {
+        let mut subscribers = vec!["monitor-A", "monitor-B"];
+        unsubscribe_matching(&mut subscribers, |id| *id == "monitor-A");
+        assert_eq!(subscribers, vec!["monitor-B"]);
     }
 }

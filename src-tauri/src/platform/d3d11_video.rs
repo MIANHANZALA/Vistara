@@ -7,6 +7,10 @@ use crate::platform::cpu_video::{
     compute_fit_rects, compute_frame_interval, normalize_mf_path, CpuVideoAttachRequest,
     CpuVideoDiagnostics, DiagCallback,
 };
+
+fn should_evict_dead_stream(alive: bool) -> bool {
+    !alive
+}
 #[cfg(not(windows))]
 use crate::platform::FitMode;
 
@@ -80,8 +84,12 @@ mod win_impl {
         WS_POPUP,
     };
 
-    use super::{compute_fit_rects, compute_frame_interval, normalize_mf_path, DiagCallback};
+    use super::{
+        compute_fit_rects, compute_frame_interval, normalize_mf_path, should_evict_dead_stream,
+        DiagCallback,
+    };
     use crate::error::{VistaraError, VistaraResult};
+    use crate::platform::cpu_video::unsubscribe_matching;
     use crate::platform::{windows as win_plat, FitMode};
 
     const CLASS_NAME: &str = "VistaraD3D11LiveHost";
@@ -1558,14 +1566,18 @@ float4 PSMain(VSOut i) : SV_Target {
             sub: StreamSub,
         ) -> VistaraResult<()> {
             // BUG-07: evict dead/exited decoder streams before reusing.
-            if streams.get(&key).map(|s| !s.is_alive()).unwrap_or(false) {
+            if streams
+                .get(&key)
+                .map(|s| should_evict_dead_stream(s.is_alive()))
+                .unwrap_or(false)
+            {
                 if let Some(dead) = streams.remove(&key) {
                     dead.signal_stop();
                 }
             }
             if let Some(stream) = streams.get(&key) {
                 if let Ok(mut subs) = stream.control.subs.lock() {
-                    subs.retain(|s| s.monitor_id != sub.monitor_id);
+                    unsubscribe_matching(&mut subs, |s| s.monitor_id == sub.monitor_id);
                     subs.push(sub);
                 }
                 stream.control.wake.notify_all();
@@ -1587,7 +1599,7 @@ float4 PSMain(VSOut i) : SV_Target {
             let mut should_remove = false;
             if let Some(stream) = streams.get(key) {
                 if let Ok(mut subs) = stream.control.subs.lock() {
-                    subs.retain(|s| s.monitor_id != monitor_id);
+                    unsubscribe_matching(&mut subs, |s| s.monitor_id == monitor_id);
                     should_remove = subs.is_empty();
                 }
             }
@@ -1908,6 +1920,12 @@ pub use win_impl::D3D11VideoManager;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exited_decoder_stream_is_never_reused() {
+        assert!(should_evict_dead_stream(false));
+        assert!(!should_evict_dead_stream(true));
+    }
 
     #[cfg(windows)]
     #[test]

@@ -185,25 +185,9 @@ pub fn run() {
     // BUG-27: Never silently fall back to an in-memory SQLite database.
     // On failure, back up the corrupt database file and recover cleanly on disk.
     let db_path = root.join("vistara.db");
-    let db = match Database::open(&db_path) {
+    let db = match open_database_with_recovery(&db_path) {
         Ok(db) => Arc::new(db),
-        Err(err) => {
-            let ts = chrono::Utc::now().timestamp();
-            let backup_path = root.join(format!("vistara.db.corrupt-{ts}.bak"));
-            if db_path.exists() {
-                let _ = std::fs::copy(&db_path, &backup_path);
-                let _ = std::fs::remove_file(&db_path);
-            }
-            tracing::error!(
-                error = %err,
-                backup = %backup_path.display(),
-                "Failed to open SQLite database; backed up original file and attempting recovery"
-            );
-            Arc::new(
-                Database::open(&db_path)
-                    .expect("failed to recover Vistara SQLite database on disk"),
-            )
-        }
+        Err(err) => panic!("failed to recover Vistara SQLite database on disk: {err}"),
     };
     let _ = db.mark_interrupted_downloads();
     let config = db
@@ -382,9 +366,9 @@ pub fn run() {
                         }
                         let st = event_app.state::<AppState>();
                         // BUG-11: Bounded backoff retry for WorkerW/monitor recovery.
-                        for delay_ms in [0u64, 300, 1000, 2000] {
-                            if delay_ms > 0 {
-                                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        for delay in workerw_recovery_delays() {
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
                             }
                             if st.engine.reconcile_monitors_and_workerw(&event_app, &st.db) {
                                 break;
@@ -629,9 +613,33 @@ pub fn run() {
         });
 }
 
+fn open_database_with_recovery(db_path: &std::path::Path) -> crate::error::VistaraResult<Database> {
+    match Database::open(db_path) {
+        Ok(db) => Ok(db),
+        Err(err) => {
+            let root = db_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let ts = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+            let backup_path = root.join(format!("vistara.db.corrupt-{ts}.bak"));
+            if db_path.exists() {
+                std::fs::copy(db_path, &backup_path)?;
+                std::fs::remove_file(db_path)?;
+            }
+            tracing::error!(error = %err, backup = %backup_path.display(), "Failed to open SQLite database; backed up original file and attempting recovery");
+            Database::open(db_path)
+        }
+    }
+}
+
+fn workerw_recovery_delays() -> [std::time::Duration; 4] {
+    [0, 300, 1000, 2000].map(std::time::Duration::from_millis)
+}
+
 #[cfg(test)]
 mod lifecycle_tests {
-    use super::AppLifecycleState;
+    use super::{open_database_with_recovery, workerw_recovery_delays, AppLifecycleState};
+    use crate::db::Database;
     use std::sync::atomic::Ordering;
 
     #[test]
@@ -643,5 +651,46 @@ mod lifecycle_tests {
         assert!(!state.explicit_quit.load(Ordering::SeqCst));
         state.explicit_quit.store(true, Ordering::SeqCst);
         assert!(state.explicit_quit.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn workerw_recovery_backoff_is_bounded() {
+        assert_eq!(
+            workerw_recovery_delays().map(|d| d.as_millis()),
+            [0, 300, 1000, 2000]
+        );
+    }
+
+    #[test]
+    fn corrupt_database_is_backed_up_and_reopened_on_disk() {
+        let root = std::env::temp_dir().join(format!(
+            "vistara-db-recovery-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("vistara.db");
+        let original = b"not a sqlite database";
+        std::fs::write(&path, original).unwrap();
+        let db = open_database_with_recovery(&path).unwrap();
+        drop(db);
+        let backup = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("vistara.db.corrupt-")
+                    && p.extension().is_some_and(|e| e == "bak")
+            })
+            .unwrap();
+        assert_eq!(std::fs::read(backup).unwrap(), original);
+        assert!(path.is_file());
+        let reopened = Database::open(&path).unwrap();
+        assert!(reopened.list_monitor_configs().unwrap().is_empty());
+        drop(reopened);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
