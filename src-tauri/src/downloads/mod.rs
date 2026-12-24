@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
@@ -94,9 +94,30 @@ pub struct DownloadControl {
     pub cancelled: AtomicBool,
 }
 
+pub fn parse_content_range_start(value: &str) -> Option<(u64, Option<u64>)> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_str, _end_str) = range_part.trim().split_once('-')?;
+    let start = start_str.trim().parse::<u64>().ok()?;
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        total_part.trim().parse::<u64>().ok()
+    };
+    Some((start, total))
+}
+
+pub fn part_file_name_for_key(safe_id: &str, cache_key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(cache_key.as_bytes());
+    let short_hash = &hex::encode(hasher.finalize())[..12];
+    format!("{safe_id}_{short_hash}.part")
+}
+
 pub struct DownloadManager {
     pub client: Client,
     semaphore: Arc<Semaphore>,
+    max_concurrent: AtomicUsize,
     controls: Mutex<HashMap<String, Arc<DownloadControl>>>,
     active_keys: Arc<Mutex<HashSet<String>>>,
 }
@@ -114,22 +135,39 @@ impl Drop for ActiveKeyGuard {
     }
 }
 
+#[cfg(test)]
 fn part_file_name(safe_id: &str, q_tag: &str) -> String {
     format!("{safe_id}_{q_tag}.part")
 }
 
 impl DownloadManager {
     pub fn new(max_concurrent: usize) -> Self {
+        let clamped = max_concurrent.clamp(1, 3);
         let client = Client::builder()
-            .user_agent("Vistara-Wallpaper-Engine/0.2.0")
+            .user_agent("Vistara-Wallpaper-Engine/1.1.1")
             .connect_timeout(std::time::Duration::from_secs(12))
             .build()
             .unwrap_or_else(|_| Client::new());
         Self {
             client,
-            semaphore: Arc::new(Semaphore::new(max_concurrent.clamp(1, 3))),
+            semaphore: Arc::new(Semaphore::new(clamped)),
+            max_concurrent: AtomicUsize::new(clamped),
             controls: Mutex::new(HashMap::new()),
             active_keys: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+
+    pub fn max_concurrency(&self) -> usize {
+        self.max_concurrent.load(Ordering::Relaxed)
+    }
+
+    /// Dynamically adjusts the concurrent download limit for subsequent transfers
+    /// without aborting in-flight downloads (BUG-37).
+    pub fn set_concurrency(&self, limit: usize) {
+        let next = limit.clamp(1, 3);
+        let prev = self.max_concurrent.swap(next, Ordering::SeqCst);
+        if next > prev {
+            self.semaphore.add_permits(next - prev);
         }
     }
 
@@ -220,7 +258,7 @@ impl DownloadManager {
             QualityTier::Q4K => "4k",
             QualityTier::Custom => "custom",
         };
-        let part_name = part_file_name(&safe_id, q_tag);
+        let part_name = part_file_name_for_key(&safe_id, &cache_key);
         let part_path: PathBuf = safe_join(cache_dir, &part_name)?;
 
         const MAX_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024;
@@ -243,7 +281,21 @@ impl DownloadManager {
             }
 
             match req.send().await {
-                Ok(r) if r.status().is_success() || r.status().as_u16() == 206 => break r,
+                Ok(r) if r.status().as_u16() == 206 && existing_len > 0 => {
+                    let valid_range = r
+                        .headers()
+                        .get(reqwest::header::CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_content_range_start)
+                        .map(|(start, _)| start == existing_len)
+                        .unwrap_or(false);
+                    if valid_range {
+                        break r;
+                    }
+                    existing_len = 0;
+                    let _ = fs::remove_file(&part_path);
+                }
+                Ok(r) if r.status().is_success() => break r,
                 Ok(r) if r.status().as_u16() == 416 && existing_len > 0 => {
                     existing_len = 0;
                     let _ = fs::remove_file(&part_path);
@@ -429,7 +481,8 @@ impl DownloadManager {
         let final_size_bytes = fs::metadata(&part_path)?.len();
 
         let ext = extension_for_mime(mime);
-        let final_name = format!("{safe_id}_{q_tag}.{ext}");
+        let final_stem = part_name.trim_end_matches(".part");
+        let final_name = format!("{final_stem}.{ext}");
         let final_path = safe_join(cache_dir, &final_name)?;
         if final_path.exists() {
             let _ = fs::remove_file(&final_path);
@@ -518,5 +571,49 @@ mod tests {
         let active = Arc::new(Mutex::new(HashSet::<String>::new()));
         assert!(active.lock().unwrap().insert("wp::2k".to_string()));
         assert!(!active.lock().unwrap().insert("wp::2k".to_string()));
+    }
+
+    #[test]
+    fn custom_part_file_names_do_not_collide() {
+        let k1 = make_cache_key(
+            "wp-1",
+            QualityTier::Custom,
+            Some(&CustomQualitySpec {
+                width: 1920,
+                height: 1080,
+                fps: 30,
+            }),
+        );
+        let k2 = make_cache_key(
+            "wp-1",
+            QualityTier::Custom,
+            Some(&CustomQualitySpec {
+                width: 2560,
+                height: 1600,
+                fps: 60,
+            }),
+        );
+        assert_ne!(
+            part_file_name_for_key("wp-1", &k1),
+            part_file_name_for_key("wp-1", &k2)
+        );
+    }
+
+    #[test]
+    fn parses_content_range_headers_strictly() {
+        assert_eq!(parse_content_range_start("bytes 1024-2047/4096"), Some((1024, Some(4096))));
+        assert_eq!(parse_content_range_start("bytes 0-99/*"), Some((0, None)));
+        assert_eq!(parse_content_range_start("items 0-9/10"), None);
+        assert_eq!(parse_content_range_start("invalid"), None);
+    }
+
+    #[test]
+    fn dynamic_concurrency_updates_clamped() {
+        let dm = DownloadManager::new(1);
+        assert_eq!(dm.max_concurrency(), 1);
+        dm.set_concurrency(3);
+        assert_eq!(dm.max_concurrency(), 3);
+        dm.set_concurrency(99);
+        assert_eq!(dm.max_concurrency(), 3);
     }
 }

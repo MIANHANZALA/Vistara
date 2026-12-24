@@ -39,9 +39,10 @@ pub fn import_local_wallpaper(
     let ext = extension_for_mime(mime_type);
     let id = uuid::Uuid::new_v4().to_string();
     fs::create_dir_all(library_root)?;
+    let staging = safe_join(library_root, &format!(".staging-{id}.{ext}"))?;
     let target = safe_join(library_root, &format!("{id}.{ext}"))?;
     source.rewind()?;
-    let mut dest = File::create(&target)?;
+    let mut dest = File::create(&staging)?;
     let mut hasher = Sha256::new();
     let mut total = 0u64;
     let mut buf = [0u8; 64 * 1024];
@@ -61,15 +62,26 @@ pub fn import_local_wallpaper(
         dest.flush()?;
         Ok(())
     })();
+    drop(dest);
     if let Err(err) = result {
-        let _ = fs::remove_file(&target);
+        let _ = fs::remove_file(&staging);
         return Err(err);
     }
     let (width, height) = if kind == "static" {
-        image::image_dimensions(&target)?
+        match image::image_dimensions(&staging) {
+            Ok(dims) => dims,
+            Err(err) => {
+                let _ = fs::remove_file(&staging);
+                return Err(err.into());
+            }
+        }
     } else {
         (1920, 1080)
     };
+    if let Err(err) = fs::rename(&staging, &target) {
+        let _ = fs::remove_file(&staging);
+        return Err(err.into());
+    }
     let title = source_path
         .file_stem()
         .and_then(|s| s.to_str())

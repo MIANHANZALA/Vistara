@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::catalog::{
     curated_open_wallpapers, pick_source_url, search_wallhaven, CatalogSearchQuery,
@@ -715,6 +715,15 @@ pub fn save_settings(
     let mut guard = state.config.lock().map_err(|_| "Config lock poisoned")?;
     *guard = settings.clone();
     drop(guard);
+    // BUG-37: Apply dynamic concurrent download limit without restarting.
+    state
+        .downloads
+        .set_concurrency(settings.concurrent_downloads as usize);
+    // BUG-34: Scope asset protocol access to user-selected external cache directory.
+    let cache_path = std::path::PathBuf::from(&settings.cache_directory);
+    if cache_path.is_dir() {
+        let _ = app.asset_protocol_scope().allow_directory(&cache_path, true);
+    }
     state.engine.apply_settings_live(&app, &settings);
     Ok(settings)
 }
