@@ -446,6 +446,7 @@ pub async fn start_download(
     let cache_key = make_cache_key(&wallpaper.id, quality, custom_spec.as_ref());
     if let Ok(Some(existing)) = state.db.get_cache_entry(&cache_key) {
         if Path::new(&existing.file_path).exists() {
+            let _ = state.db.touch_cache_entry(&cache_key);
             if auto_apply {
                 let req = ApplyWallpaperRequest {
                     wallpaper_id: wallpaper.id.clone(),
@@ -595,11 +596,19 @@ fn clear_cache_entries(
         .list_imported_wallpaper_ids()
         .map_err(|e| e.to_string())?;
     let mut removed = 0;
+    let mut errors = Vec::new();
     for entry in entries {
         if imported_ids.contains(&entry.wallpaper_id) || pinned.contains(&entry.wallpaper_id) {
             continue;
         }
-        let _ = std::fs::remove_file(&entry.file_path);
+        // BUG-22: Verify filesystem deletion before removing DB records.
+        let path = Path::new(&entry.file_path);
+        if path.exists() {
+            if let Err(err) = std::fs::remove_file(path) {
+                errors.push(format!("{}: {err}", path.display()));
+                continue;
+            }
+        }
         if db
             .delete_cache_entry(&entry.cache_key)
             .map_err(|e| e.to_string())?
@@ -607,6 +616,13 @@ fn clear_cache_entries(
         {
             removed += 1;
         }
+    }
+    if !errors.is_empty() {
+        return Err(format!(
+            "Failed to delete {} cached file(s): {}",
+            errors.len(),
+            errors.join("; ")
+        ));
     }
     Ok(removed)
 }
@@ -627,14 +643,29 @@ pub fn delete_cache_item(state: State<'_, AppState>, cache_key: String) -> Resul
                 "Imported wallpapers must be removed from the library, not cache".to_string(),
             );
         }
+        let is_pinned = state
+            .engine
+            .inner
+            .lock()
+            .map(|g| {
+                g.configs
+                    .values()
+                    .any(|c| c.active_wallpaper_id.as_deref() == Some(entry.wallpaper_id.as_str()))
+            })
+            .unwrap_or(false);
+        if is_pinned {
+            return Err("Cannot delete cache entry while wallpaper is active".to_string());
+        }
+        let path = Path::new(&entry.file_path);
+        if path.exists() {
+            std::fs::remove_file(path)
+                .map_err(|e| format!("Failed to delete cached file {}: {e}", path.display()))?;
+        }
     }
-    if let Some(entry) = state
+    let _ = state
         .db
         .delete_cache_entry(&cache_key)
-        .map_err(|e| e.to_string())?
-    {
-        let _ = std::fs::remove_file(&entry.file_path);
-    }
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -658,8 +689,20 @@ pub fn clear_unused_cache(state: State<'_, AppState>) -> Result<usize, String> {
 
 #[tauri::command]
 pub fn clear_all_cache(state: State<'_, AppState>) -> Result<(), String> {
+    let pinned: Vec<String> = {
+        let guard = state
+            .engine
+            .inner
+            .lock()
+            .map_err(|_| "Engine lock poisoned")?;
+        guard
+            .configs
+            .values()
+            .filter_map(|c| c.active_wallpaper_id.clone())
+            .collect()
+    };
     let entries = state.db.list_cache_entries().map_err(|e| e.to_string())?;
-    clear_cache_entries(&state.db, entries, &[])?;
+    clear_cache_entries(&state.db, entries, &pinned)?;
     Ok(())
 }
 
@@ -782,6 +825,16 @@ pub async fn advance_active_playlist(
         .clone();
     let catalog = curated_open_wallpapers();
     if let Some(wp) = catalog.into_iter().find(|w| w.id == next_id) {
+        let cached_path = state
+            .db
+            .list_cache_entries()
+            .ok()
+            .and_then(|entries| {
+                entries
+                    .into_iter()
+                    .find(|e| e.wallpaper_id == wp.id && Path::new(&e.file_path).is_file())
+                    .map(|e| e.file_path)
+            });
         let req = ApplyWallpaperRequest {
             wallpaper_id: wp.id,
             monitor_id: None,
@@ -791,43 +844,85 @@ pub async fn advance_active_playlist(
             is_live: wp.kind == "live",
             live_renderer: wp.live_renderer,
             shader_preset: wp.shader_preset,
-            file_path: None,
+            file_path: cached_path,
             image_url: Some(wp.image_url),
             volume: Some(cfg.volume),
             muted: Some(cfg.muted),
             speed: Some(1.0),
             mouse_interactive: Some(true),
         };
-        let _ = state.engine.apply(&app, &state.db, &cfg, req);
+        state
+            .engine
+            .apply(&app, &state.db, &cfg, req)
+            .map_err(|e| e.to_string())?;
     } else if let Some(mut rec) = state
         .db
         .get_imported_wallpaper(&next_id)
         .map_err(|e| e.to_string())?
     {
         crate::library::resolve_imported_metadata(&mut rec, &app_data_root().join("library"));
-        if rec.file_exists {
-            let req = ApplyWallpaperRequest {
-                wallpaper_id: rec.id,
-                monitor_id: None,
-                quality: cfg.default_quality,
-                custom_spec: Some(cfg.custom_quality_spec.clone()),
-                fit_mode: FitMode::Fill,
-                is_live: rec.kind == "live",
-                live_renderer: if rec.kind == "live" {
-                    Some("video".into())
-                } else {
-                    None
-                },
-                shader_preset: None,
-                file_path: Some(rec.file_path),
-                image_url: None,
-                volume: Some(cfg.volume),
-                muted: Some(cfg.muted),
-                speed: Some(1.0),
-                mouse_interactive: Some(true),
-            };
-            let _ = state.engine.apply(&app, &state.db, &cfg, req);
+        if !rec.file_exists {
+            return Err(format!(
+                "Imported wallpaper file missing for playlist item '{next_id}'"
+            ));
         }
+        let req = ApplyWallpaperRequest {
+            wallpaper_id: rec.id,
+            monitor_id: None,
+            quality: cfg.default_quality,
+            custom_spec: Some(cfg.custom_quality_spec.clone()),
+            fit_mode: FitMode::Fill,
+            is_live: rec.kind == "live",
+            live_renderer: if rec.kind == "live" {
+                Some("video".into())
+            } else {
+                None
+            },
+            shader_preset: None,
+            file_path: Some(rec.file_path),
+            image_url: None,
+            volume: Some(cfg.volume),
+            muted: Some(cfg.muted),
+            speed: Some(1.0),
+            mouse_interactive: Some(true),
+        };
+        state
+            .engine
+            .apply(&app, &state.db, &cfg, req)
+            .map_err(|e| e.to_string())?;
+    } else if let Some(entry) = state
+        .db
+        .list_cache_entries()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|e| e.wallpaper_id == next_id && Path::new(&e.file_path).is_file())
+    {
+        let _ = state.db.touch_cache_entry(&entry.cache_key);
+        let is_video = entry.mime_type.starts_with("video/");
+        let req = ApplyWallpaperRequest {
+            wallpaper_id: next_id.clone(),
+            monitor_id: None,
+            quality: cfg.default_quality,
+            custom_spec: Some(cfg.custom_quality_spec.clone()),
+            fit_mode: FitMode::Fill,
+            is_live: is_video,
+            live_renderer: if is_video { Some("video".into()) } else { None },
+            shader_preset: None,
+            file_path: Some(entry.file_path),
+            image_url: None,
+            volume: Some(cfg.volume),
+            muted: Some(cfg.muted),
+            speed: Some(1.0),
+            mouse_interactive: Some(true),
+        };
+        state
+            .engine
+            .apply(&app, &state.db, &cfg, req)
+            .map_err(|e| e.to_string())?;
+    } else {
+        return Err(format!(
+            "Could not resolve playlist wallpaper '{next_id}' in catalog, library, or cache"
+        ));
     }
 
     Ok(Some(next_id))

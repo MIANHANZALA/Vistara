@@ -838,6 +838,9 @@ impl WallpaperEngine {
                 guard.configs.insert(m.id.clone(), rec);
             }
             let _ = db.record_recent(&req.wallpaper_id);
+            if let Some(ref fp) = req.file_path {
+                let _ = db.touch_cache_entry_by_path(fp);
+            }
             drop(guard);
             if req.is_live {
                 self.apply_settings_live(app, cfg);

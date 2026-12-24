@@ -413,7 +413,12 @@ pub fn apply_static_wallpaper_for_monitor(
             }
         }
     }
-    // COM unavailable or no target rectangle: retain reliable legacy behavior.
+    // COM unavailable or no target rectangle: retain reliable legacy behavior only for global apply.
+    if monitor_rect.is_some() {
+        return Err(VistaraError::Platform(
+            "Unable to apply static wallpaper per-monitor via IDesktopWallpaper".into(),
+        ));
+    }
     apply_static_wallpaper(&normalized, cache_dir, fit_mode, None)
 }
 

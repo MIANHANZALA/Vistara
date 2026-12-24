@@ -204,6 +204,7 @@ pub fn run() {
             )
         }
     };
+    let _ = db.mark_interrupted_downloads();
     let config = db
         .load_settings(&cache_dir)
         .unwrap_or_else(|_| config::AppConfig::default_with_dirs(&cache_dir));
@@ -379,10 +380,14 @@ pub fn run() {
                             }
                         }
                         let st = event_app.state::<AppState>();
-                        if !st.engine.reconcile_monitors_and_workerw(&event_app, &st.db) {
-                            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
-                            let st = event_app.state::<AppState>();
-                            let _ = st.engine.reconcile_monitors_and_workerw(&event_app, &st.db);
+                        // BUG-11: Bounded backoff retry for WorkerW/monitor recovery.
+                        for delay_ms in [0u64, 300, 1000, 2000] {
+                            if delay_ms > 0 {
+                                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                            }
+                            if st.engine.reconcile_monitors_and_workerw(&event_app, &st.db) {
+                                break;
+                            }
                         }
                     }
                 }

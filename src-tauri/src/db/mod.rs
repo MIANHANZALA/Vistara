@@ -465,6 +465,20 @@ impl Database {
         Ok(())
     }
 
+    /// BUG-35: Recover unfinished downloads left in queued/downloading state after restart.
+    pub fn mark_interrupted_downloads(&self) -> VistaraResult<usize> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let affected = conn.execute(
+            "UPDATE downloads
+             SET status = 'interrupted',
+                 error_message = COALESCE(error_message, 'Interrupted by application restart'),
+                 updated_at = ?1
+             WHERE status IN ('queued', 'downloading')",
+            params![Self::now_ts()],
+        )?;
+        Ok(affected)
+    }
+
     pub fn list_downloads(&self, limit: usize) -> VistaraResult<Vec<DownloadRecord>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
@@ -561,6 +575,26 @@ impl Database {
         Ok(entries.into_iter().find(|e| e.cache_key == cache_key))
     }
 
+    /// BUG-38: Update last_accessed_at when a cached entry is actually used.
+    pub fn touch_cache_entry(&self, cache_key: &str) -> VistaraResult<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE cache_entries SET last_accessed_at = ?1 WHERE cache_key = ?2",
+            params![Self::now_ts(), cache_key],
+        )?;
+        Ok(())
+    }
+
+    /// BUG-38: Update last_accessed_at by file path when applied directly.
+    pub fn touch_cache_entry_by_path(&self, file_path: &str) -> VistaraResult<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE cache_entries SET last_accessed_at = ?1 WHERE file_path = ?2",
+            params![Self::now_ts(), file_path],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_cache_entry(&self, cache_key: &str) -> VistaraResult<Option<CacheEntryRecord>> {
         let existing = self.get_cache_entry(cache_key)?;
         if existing
@@ -580,6 +614,7 @@ impl Database {
     }
 
     pub fn verify_cache_integrity(&self) -> VistaraResult<(usize, usize)> {
+        use std::io::Read;
         let entries = self.list_cache_entries()?;
         let imported_ids = self.list_imported_wallpaper_ids()?;
         let mut valid = 0usize;
@@ -598,14 +633,30 @@ impl Database {
                 valid += 1;
                 continue;
             }
-            match fs::read(path) {
-                Ok(bytes) => {
-                    let digest = hex::encode(Sha256::digest(&bytes));
-                    if digest == entry.sha256 {
-                        valid += 1;
-                    } else {
-                        invalid_keys.push(entry.cache_key.clone());
+            // BUG-33: Stream SHA-256 verification with bounded 64 KB buffer.
+            let hash_result = (|| -> std::io::Result<String> {
+                let mut file = fs::File::open(path)?;
+                let mut hasher = Sha256::new();
+                let mut buf = [0u8; 65_536];
+                loop {
+                    let n = file.read(&mut buf)?;
+                    if n == 0 {
+                        break;
                     }
+                    hasher.update(&buf[..n]);
+                }
+                Ok(hex::encode(hasher.finalize()))
+            })();
+            match hash_result {
+                Ok(digest) if digest == entry.sha256 => {
+                    valid += 1;
+                }
+                Ok(_) => {
+                    let quarantine = path.with_extension("corrupt");
+                    if let Err(err) = fs::rename(path, &quarantine) {
+                        tracing::warn!(path = %path.display(), error = %err, "Failed to quarantine corrupt cache file");
+                    }
+                    invalid_keys.push(entry.cache_key.clone());
                 }
                 Err(_) => invalid_keys.push(entry.cache_key.clone()),
             }
@@ -646,7 +697,14 @@ impl Database {
             if pinned_wallpaper_ids.contains(&entry.wallpaper_id) {
                 continue;
             }
-            let _ = fs::remove_file(&entry.file_path);
+            // BUG-22: Verify disk deletion before removing the DB record.
+            let path = Path::new(&entry.file_path);
+            if path.exists() {
+                if let Err(err) = fs::remove_file(path) {
+                    tracing::warn!(path = %path.display(), error = %err, "Skipping cache prune because file deletion failed");
+                    continue;
+                }
+            }
             let _ = self.delete_cache_entry(&entry.cache_key);
             total = total.saturating_sub(entry.size_bytes);
             removed += 1;
@@ -934,6 +992,106 @@ mod tests {
         assert_eq!(cache[0].wallpaper_id, "imported-1");
         assert!(db.delete_cache_entry("imported-key").unwrap().is_none());
         assert_eq!(db.list_cache_entries().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn mark_interrupted_downloads_recovers_active_rows() {
+        let db = Database::open_in_memory().unwrap();
+        let mk = |id: &str, status: &str| DownloadRecord {
+            id: id.into(),
+            wallpaper_id: "wp".into(),
+            quality: "4k".into(),
+            custom_spec: None,
+            target_monitor_id: "all".into(),
+            status: status.into(),
+            total_bytes: 100,
+            downloaded_bytes: 50,
+            sha256: None,
+            error_message: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        db.upsert_download(&mk("d1", "downloading")).unwrap();
+        db.upsert_download(&mk("d2", "queued")).unwrap();
+        db.upsert_download(&mk("d3", "completed")).unwrap();
+        assert_eq!(db.mark_interrupted_downloads().unwrap(), 2);
+        let rows = db.list_downloads(10).unwrap();
+        assert_eq!(
+            rows.iter().find(|r| r.id == "d1").unwrap().status,
+            "interrupted"
+        );
+        assert_eq!(
+            rows.iter().find(|r| r.id == "d2").unwrap().status,
+            "interrupted"
+        );
+        assert_eq!(
+            rows.iter().find(|r| r.id == "d3").unwrap().status,
+            "completed"
+        );
+    }
+
+    #[test]
+    fn touch_cache_entry_updates_lru_order() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_cache_entry(&CacheEntryRecord {
+            cache_key: "old".into(),
+            wallpaper_id: "old".into(),
+            quality: "4k".into(),
+            custom_spec: None,
+            file_path: "nonexistent_old.png".into(),
+            mime_type: "image/png".into(),
+            size_bytes: 500,
+            sha256: "builtin".into(),
+            cached_at: 10,
+            last_accessed_at: 10,
+        })
+        .unwrap();
+        db.upsert_cache_entry(&CacheEntryRecord {
+            cache_key: "newer".into(),
+            wallpaper_id: "newer".into(),
+            quality: "4k".into(),
+            custom_spec: None,
+            file_path: "nonexistent_newer.png".into(),
+            mime_type: "image/png".into(),
+            size_bytes: 500,
+            sha256: "builtin".into(),
+            cached_at: 20,
+            last_accessed_at: 20,
+        })
+        .unwrap();
+        db.touch_cache_entry("old").unwrap();
+        assert_eq!(db.prune_cache_to_limit(600, &[]).unwrap(), 1);
+        let remaining = db.list_cache_entries().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].cache_key, "old");
+    }
+
+    #[test]
+    fn verify_cache_integrity_streams_and_quarantines_corrupt_file() {
+        let db = Database::open_in_memory().unwrap();
+        let root = std::env::temp_dir().join(format!("vistara-verify-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let bad_path = root.join("bad.bin");
+        fs::write(&bad_path, b"corrupted payload").unwrap();
+        db.upsert_cache_entry(&CacheEntryRecord {
+            cache_key: "bad-key".into(),
+            wallpaper_id: "bad-wp".into(),
+            quality: "4k".into(),
+            custom_spec: None,
+            file_path: bad_path.to_string_lossy().into_owned(),
+            mime_type: "application/octet-stream".into(),
+            size_bytes: 17,
+            sha256: "0".repeat(64),
+            cached_at: 1,
+            last_accessed_at: 1,
+        })
+        .unwrap();
+        let (valid, removed) = db.verify_cache_integrity().unwrap();
+        assert_eq!(valid, 0);
+        assert_eq!(removed, 1);
+        assert!(!bad_path.exists());
+        assert!(bad_path.with_extension("corrupt").exists());
         let _ = fs::remove_dir_all(root);
     }
 }
