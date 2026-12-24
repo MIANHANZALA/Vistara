@@ -40,6 +40,8 @@ export function validatePresetJson(
     return { ok: false, error: 'Preset JSON must be an object.' }
   }
   const obj = parsed as Record<string, unknown>
+  const unknown = Object.keys(obj).find((key) => !VALID_KEYS.has(key))
+  if (unknown) return { ok: false, error: `Unknown preset field "${unknown}".` }
   const knownCount = Object.keys(obj).filter((k) => VALID_KEYS.has(k)).length
   if (knownCount === 0) {
     return { ok: false, error: 'JSON object contains no recognized Vistara preset fields.' }

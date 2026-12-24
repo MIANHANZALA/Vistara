@@ -317,6 +317,12 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
   const [selectedCollectionId, setSelectedCollectionId] = useState<string | null>(null)
   const [filters, setFiltersState] = useState<SearchFilters>(DEFAULT_FILTERS)
   const [catalogItems, setCatalogItems] = useState<Wallpaper[]>(WALLPAPERS)
+  const [wallpaperMeta, setWallpaperMeta] = useState<Wallpaper[]>(() => {
+    try {
+      const parsed = JSON.parse(localStorage.getItem('vistara.wallpaperMeta') ?? '{}') as Record<string, Wallpaper>
+      return Object.values(parsed).filter((item) => item && typeof item.id === 'string')
+    } catch { return [] }
+  })
   const [catalogLoading, setCatalogLoading] = useState(false)
   const [catalogNote, setCatalogNote] = useState<string | null>(null)
 
@@ -631,10 +637,11 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
       })
       if (wp) {
         try {
-          const raw = localStorage.getItem('vistara.wallpaperMeta')
-          const map = raw ? (JSON.parse(raw) as Record<string, Wallpaper>) : {}
+          const map = Object.fromEntries(wallpaperMeta.map((item) => [item.id, item]))
+          try { Object.assign(map, JSON.parse(localStorage.getItem('vistara.wallpaperMeta') ?? '{}')) } catch { /* ignore malformed metadata */ }
           map[wp.id] = wp
           localStorage.setItem('vistara.wallpaperMeta', JSON.stringify(map))
+          setWallpaperMeta(Object.values(map))
         } catch {
           // ignore storage quota errors
         }
@@ -660,7 +667,7 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
         )
       }
     },
-    [catalogItems, importedWallpapers, pushToast]
+    [catalogItems, importedWallpapers, wallpaperMeta, pushToast]
   )
 
   const applyingLocalRef = useRef<Set<string>>(new Set())
@@ -1378,15 +1385,10 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
 
   const updateSettings = useCallback(
     (patch: Partial<AppSettings>) => {
-      let prevSnapshot: AppSettings | null = null
-      let nextSettings: AppSettings | null = null
-      setSettings((prev) => {
-        prevSnapshot = prev
-        const next = { ...prev, ...patch }
-        nextSettings = next
-        return next
-      })
-      if (isTauriRuntime() && nextSettings) {
+      const prevSnapshot = settings
+      const nextSettings = { ...prevSnapshot, ...patch }
+      setSettings(nextSettings)
+      if (isTauriRuntime()) {
         void saveSettingsIPC(nextSettings).then((saved) => {
           if (!saved) {
             if (prevSnapshot) setSettings(prevSnapshot)
@@ -1399,7 +1401,7 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
         })
       }
     },
-    [pushToast]
+    [pushToast, settings]
   )
 
   const importFromPC = useCallback(async () => {
@@ -1471,8 +1473,8 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
 
   const combinedCatalog = useMemo(() => {
     const ids = new Set(importedWallpapers.map((w) => w.id))
-    return [...importedWallpapers, ...catalogItems.filter((w) => !ids.has(w.id))]
-  }, [catalogItems, importedWallpapers])
+    return [...importedWallpapers, ...catalogItems.filter((w) => !ids.has(w.id)), ...wallpaperMeta.filter((w) => !ids.has(w.id) && !catalogItems.some((c) => c.id === w.id))]
+  }, [catalogItems, importedWallpapers, wallpaperMeta])
 
   const cacheUsedMb = useMemo(
     () => cached.reduce((sum, item) => sum + item.sizeMb, 0),

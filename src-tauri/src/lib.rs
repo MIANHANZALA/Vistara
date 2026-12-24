@@ -113,7 +113,14 @@ mod single_instance {
                 if GetLastError() == ERROR_ALREADY_EXISTS {
                     CloseHandle(mutex);
                     AllowSetForegroundWindow(ASFW_ANY);
-                    let ev = OpenEventW(EVENT_MODIFY_STATE, 0, ename.as_ptr());
+                    let mut ev = std::ptr::null_mut();
+                    for _ in 0..10 {
+                        ev = OpenEventW(EVENT_MODIFY_STATE, 0, ename.as_ptr());
+                        if !ev.is_null() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
                     if !ev.is_null() {
                         SetEvent(ev);
                         CloseHandle(ev);

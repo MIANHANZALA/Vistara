@@ -115,6 +115,7 @@ describe('Vistara core frontend helpers', () => {
     expect(validatePresetJson('{"blurPx":null}', 'wp-1', defaults).ok).toBe(false)
     expect(validatePresetJson('{"overlayText":123}', 'wp-1', defaults).ok).toBe(false)
     expect(validatePresetJson('{"unknown":1}', 'wp-1', defaults).ok).toBe(false)
+    expect(validatePresetJson('{"brightness":1.2,"unknown":1}', 'wp-1', defaults).ok).toBe(false)
 
     const valid = validatePresetJson(
       '{"blurPx":12,"brightness":1.2,"muted":false,"overlayText":"Vistara"}',

@@ -1067,17 +1067,22 @@ mod win_impl {
                 .path
                 .canonicalize()
                 .unwrap_or_else(|_| req.path.to_path_buf());
+            let stream_key = PathBuf::from(format!(
+                "{}@{}x",
+                canonical.display(),
+                (req.playback_speed.clamp(0.25, 4.0) * 100.0).round() as u32
+            ));
             let mut state = self.inner.lock().expect("cpu_video mutex poisoned");
 
             // Evict dead/exited streams (BUG-07) before deciding whether to reuse.
             let reuse_host = state
                 .hosts
                 .get(req.monitor_id)
-                .map(|e| e.stream_key == canonical && win_plat::is_window_valid(e.host.hwnd))
+                .map(|e| e.stream_key == stream_key && win_plat::is_window_valid(e.host.hwnd))
                 .unwrap_or(false)
                 && state
                     .streams
-                    .get(&canonical)
+                    .get(&stream_key)
                     .map(|s| s.is_alive())
                     .unwrap_or(false);
 
@@ -1097,7 +1102,7 @@ mod win_impl {
                         req.height,
                     );
                     let hwnd = entry.host.hwnd;
-                    if let Some(stream) = state.streams.get(&canonical) {
+                    if let Some(stream) = state.streams.get(&stream_key) {
                         if let Ok(mut subs) = stream.control.subs.lock() {
                             if let Some(sub) =
                                 subs.iter_mut().find(|s| s.monitor_id == req.monitor_id)
@@ -1129,16 +1134,16 @@ mod win_impl {
             // BUG-07: evict any dead/exited stream for this canonical path.
             if state
                 .streams
-                .get(&canonical)
+                .get(&stream_key)
                 .map(|s| !s.is_alive())
                 .unwrap_or(false)
             {
-                if let Some(dead) = state.streams.remove(&canonical) {
+                if let Some(dead) = state.streams.remove(&stream_key) {
                     dead.signal_stop();
                 }
             }
 
-            let stream = if let Some(existing) = state.streams.get(&canonical) {
+            let stream = if let Some(existing) = state.streams.get(&stream_key) {
                 Arc::clone(existing)
             } else {
                 let spawned = Arc::new(
@@ -1146,7 +1151,7 @@ mod win_impl {
                 );
                 state
                     .streams
-                    .insert(canonical.clone(), Arc::clone(&spawned));
+                    .insert(stream_key.clone(), Arc::clone(&spawned));
                 spawned
             };
 
@@ -1175,7 +1180,7 @@ mod win_impl {
                 req.monitor_id.to_string(),
                 CpuMonitorEntry {
                     host,
-                    stream_key: canonical,
+                    stream_key,
                     wallpaper_id: req.wallpaper_id.to_string(),
                     fit_mode: req.fit_mode,
                     paused: req.paused,

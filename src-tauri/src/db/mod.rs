@@ -782,6 +782,15 @@ impl Database {
         Ok(())
     }
 
+    pub fn delete_monitor_config(&self, monitor_id: &str) -> VistaraResult<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "DELETE FROM monitor_configs WHERE monitor_id=?1",
+            params![monitor_id],
+        )?;
+        Ok(())
+    }
+
     pub fn list_monitor_configs(&self) -> VistaraResult<Vec<MonitorConfigRecord>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(

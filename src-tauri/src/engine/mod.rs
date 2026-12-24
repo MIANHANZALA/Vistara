@@ -803,32 +803,64 @@ impl WallpaperEngine {
                     .filter_map(|m| guard.configs.get(&m.id).cloned().map(|r| (m.id.clone(), r)))
                     .collect::<HashMap<_, _>>()
             };
+            let previous_live = {
+                let guard = self.inner.lock().expect("engine mutex poisoned");
+                targets
+                    .iter()
+                    .map(|m| (m.id.clone(), guard.live_payloads.get(&m.id).cloned()))
+                    .collect::<HashMap<_, _>>()
+            };
+            let mut applied_static: Vec<(DetectedMonitor, Option<String>)> = Vec::new();
+            let mut applied_live: Vec<(DetectedMonitor, Option<LiveHostPayload>)> = Vec::new();
+            let rollback =
+                |statics: &[(DetectedMonitor, Option<String>)],
+                 lives: &[(DetectedMonitor, Option<LiveHostPayload>)]| {
+                    for (monitor, previous) in lives.iter().rev() {
+                        self.teardown_live_host(app, &monitor.id);
+                        if let Some(payload) = previous {
+                            let _ =
+                                self.ensure_live_host(app, monitor, payload.clone(), generation);
+                        }
+                    }
+                    for (monitor, previous) in statics.iter().rev() {
+                        let _ = platform::restore_monitor_static_wallpaper(
+                            (monitor.x, monitor.y, monitor.width, monitor.height),
+                            previous.as_deref(),
+                        );
+                    }
+                };
 
             if !req.is_live {
                 // Detach any active live host windows on target monitors and apply native static wallpaper
                 for m in &targets {
+                    let previous_path =
+                        platform::get_monitor_static_wallpaper_path((m.x, m.y, m.width, m.height));
                     self.teardown_live_host(app, &m.id);
                     if let Some(path_str) = &req.file_path {
                         let p = Path::new(path_str);
-                        if let Some(previous) = platform::get_monitor_static_wallpaper_path((
-                            m.x, m.y, m.width, m.height,
-                        )) {
+                        if let Some(previous) = &previous_path {
                             if !previous.ends_with("active-static-wallpaper.png") {
-                                db.save_monitor_previous_wallpaper_if_unset(&m.id, &previous)?;
+                                db.save_monitor_previous_wallpaper_if_unset(&m.id, previous)?;
                             }
                         }
                         if p.is_file() {
-                            platform::apply_static_wallpaper_for_monitor(
+                            if let Err(error) = platform::apply_static_wallpaper_for_monitor(
                                 p,
                                 Path::new(&cfg.cache_directory),
                                 req.fit_mode,
                                 Some((m.x, m.y, m.width, m.height)),
                                 Some((m.width, m.height)),
-                            )?;
+                            ) {
+                                rollback(&applied_static, &applied_live);
+                                return Err(error);
+                            }
+                            applied_static.push((m.clone(), previous_path));
                         } else {
+                            rollback(&applied_static, &applied_live);
                             return Err(crate::error::VistaraError::NotFound(path_str.clone()));
                         }
                     } else {
+                        rollback(&applied_static, &applied_live);
                         return Err(crate::error::VistaraError::NotFound(
                             "Static wallpaper file path is missing".into(),
                         ));
@@ -890,7 +922,11 @@ impl WallpaperEngine {
                         net_rx_kbps: 0.0,
                         net_tx_kbps: 0.0,
                     };
-                    self.ensure_live_host(app, m, payload, generation)?;
+                    applied_live.push((m.clone(), previous_live.get(&m.id).cloned().flatten()));
+                    if let Err(error) = self.ensure_live_host(app, m, payload, generation) {
+                        rollback(&applied_static, &applied_live);
+                        return Err(error);
+                    }
                     if let Some(custom) = db.get_wallpaper_customization(&req.wallpaper_id)? {
                         self.apply_customization_live(app, &req.wallpaper_id, &custom);
                     }
@@ -913,6 +949,13 @@ impl WallpaperEngine {
                 if let Err(error) = db.save_monitor_config(&rec) {
                     for (id, previous) in &previous_configs {
                         guard.configs.insert(id.clone(), previous.clone());
+                        let _ = db.save_monitor_config(previous);
+                    }
+                    for m in &targets {
+                        if !previous_configs.contains_key(&m.id) {
+                            let _ = db.delete_monitor_config(&m.id);
+                            guard.configs.remove(&m.id);
+                        }
                     }
                     return Err(error);
                 }

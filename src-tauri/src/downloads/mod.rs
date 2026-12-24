@@ -94,17 +94,28 @@ pub struct DownloadControl {
     pub cancelled: AtomicBool,
 }
 
-pub fn parse_content_range_start(value: &str) -> Option<(u64, Option<u64>)> {
+pub fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
     let rest = value.trim().strip_prefix("bytes ")?;
     let (range_part, total_part) = rest.split_once('/')?;
-    let (start_str, _end_str) = range_part.trim().split_once('-')?;
+    let (start_str, end_str) = range_part.trim().split_once('-')?;
     let start = start_str.trim().parse::<u64>().ok()?;
+    let end = end_str.trim().parse::<u64>().ok()?;
+    if start > end {
+        return None;
+    }
     let total = if total_part.trim() == "*" {
         None
     } else {
-        total_part.trim().parse::<u64>().ok()
+        Some(total_part.trim().parse::<u64>().ok()?)
     };
-    Some((start, total))
+    if total.is_some_and(|total| end >= total) {
+        return None;
+    }
+    Some((start, end, total))
+}
+
+pub fn parse_content_range_start(value: &str) -> Option<(u64, Option<u64>)> {
+    parse_content_range(value).map(|(start, _, total)| (start, total))
 }
 
 pub fn part_file_name_for_key(safe_id: &str, cache_key: &str) -> String {
@@ -350,6 +361,16 @@ impl DownloadManager {
                     }
                     existing_len = 0;
                     let _ = fs::remove_file(&part_path);
+                }
+                Ok(r) if r.status().as_u16() == 206 => {
+                    existing_len = 0;
+                    let _ = fs::remove_file(&part_path);
+                    if attempt >= 1 {
+                        return Err(VistaraError::Platform(
+                            "Server repeatedly returned HTTP 206 to a full download request".into(),
+                        ));
+                    }
+                    attempt += 1;
                 }
                 Ok(r) if r.status().is_success() => break r,
                 Ok(r) if r.status().as_u16() == 416 && existing_len > 0 => {
@@ -723,6 +744,14 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn download_to_cache_http_206_without_resume_retries_as_full_request() {
+        let entry = run_http_download(206, "Content-Range: bytes 0-3/8\r\n", PNG.to_vec(), None, 2)
+            .await
+            .unwrap();
+        assert_eq!(entry.size_bytes, 8);
+    }
+
+    #[tokio::test]
     async fn download_to_cache_http_416_discards_partial_and_retries_cleanly() {
         let entry = run_http_download(
             416,
@@ -802,6 +831,8 @@ mod tests {
         assert_eq!(parse_content_range_start("bytes 0-99/*"), Some((0, None)));
         assert_eq!(parse_content_range_start("items 0-9/10"), None);
         assert_eq!(parse_content_range_start("invalid"), None);
+        assert_eq!(parse_content_range_start("bytes 8-7/10"), None);
+        assert_eq!(parse_content_range_start("bytes 0-10/10"), None);
     }
 
     #[test]

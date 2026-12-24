@@ -330,17 +330,31 @@ pub fn get_monitor_static_wallpaper_path(monitor_rect: (i32, i32, u32, u32)) -> 
                     .ok()?;
             for i in 0..wallpaper.GetMonitorDevicePathCount().ok()? {
                 let monitor = wallpaper.GetMonitorDevicePathAt(i).ok()?;
-                let rect = wallpaper.GetMonitorRECT(PCWSTR(monitor.0)).ok()?;
-                if rect.left == x
+                let rect = match wallpaper.GetMonitorRECT(PCWSTR(monitor.0)) {
+                    Ok(rect) => rect,
+                    Err(_) => {
+                        CoTaskMemFree(Some(monitor.0 as _));
+                        continue;
+                    }
+                };
+                let matched = rect.left == x
                     && rect.top == y
                     && (rect.right - rect.left) as u32 == width
-                    && (rect.bottom - rect.top) as u32 == height
-                {
-                    let path = wallpaper.GetWallpaper(PCWSTR(monitor.0)).ok()?;
+                    && (rect.bottom - rect.top) as u32 == height;
+                if matched {
+                    let path = match wallpaper.GetWallpaper(PCWSTR(monitor.0)) {
+                        Ok(path) => path,
+                        Err(_) => {
+                            CoTaskMemFree(Some(monitor.0 as _));
+                            return None;
+                        }
+                    };
                     let value = path.to_string().ok();
                     CoTaskMemFree(Some(path.0 as _));
+                    CoTaskMemFree(Some(monitor.0 as _));
                     return value;
                 }
+                CoTaskMemFree(Some(monitor.0 as _));
             }
             None
         })();
@@ -357,7 +371,8 @@ pub fn restore_monitor_static_wallpaper(
 ) -> VistaraResult<()> {
     use windows::core::PCWSTR;
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_APARTMENTTHREADED,
     };
     use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper};
     let fallback = std::env::var_os("SystemRoot")
@@ -386,22 +401,29 @@ pub fn restore_monitor_static_wallpaper(
                 let monitor = wallpaper
                     .GetMonitorDevicePathAt(i)
                     .map_err(|e| VistaraError::Platform(e.to_string()))?;
-                let rect = wallpaper
-                    .GetMonitorRECT(PCWSTR(monitor.0))
-                    .map_err(|e| VistaraError::Platform(e.to_string()))?;
+                let rect_result = wallpaper.GetMonitorRECT(PCWSTR(monitor.0));
+                let rect = match rect_result {
+                    Ok(rect) => rect,
+                    Err(e) => {
+                        CoTaskMemFree(Some(monitor.0 as _));
+                        return Err(VistaraError::Platform(e.to_string()));
+                    }
+                };
                 if rect.left == x
                     && rect.top == y
                     && (rect.right - rect.left) as u32 == width
                     && (rect.bottom - rect.top) as u32 == height
                 {
                     let wide = to_wide(&path.to_string_lossy());
-                    wallpaper
-                        .SetWallpaper(PCWSTR(monitor.0), PCWSTR(wide.as_ptr()))
-                        .map_err(|e| {
-                            VistaraError::Platform(format!("SetWallpaper for monitor: {e}"))
-                        })?;
+                    let set_result =
+                        wallpaper.SetWallpaper(PCWSTR(monitor.0), PCWSTR(wide.as_ptr()));
+                    CoTaskMemFree(Some(monitor.0 as _));
+                    set_result.map_err(|e| {
+                        VistaraError::Platform(format!("SetWallpaper for monitor: {e}"))
+                    })?;
                     return Ok(());
                 }
+                CoTaskMemFree(Some(monitor.0 as _));
             }
             Err(VistaraError::NotFound(
                 "Target monitor not found in IDesktopWallpaper".into(),
@@ -459,7 +481,8 @@ pub fn apply_static_wallpaper_for_monitor(
         let _ = (x, y, w, h);
         use windows::core::PCWSTR;
         use windows::Win32::System::Com::{
-            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+            COINIT_APARTMENTTHREADED,
         };
         use windows::Win32::UI::Shell::{
             DesktopWallpaper, IDesktopWallpaper, DWPOS_CENTER, DWPOS_FILL, DWPOS_FIT, DWPOS_SPAN,
@@ -481,10 +504,11 @@ pub fn apply_static_wallpaper_for_monitor(
                                 && (r.right - r.left) as u32 == w
                                 && (r.bottom - r.top) as u32 == h
                             {
-                                matched = Some(path);
+                                matched = Some(path.0);
                                 break;
                             }
                         }
+                        CoTaskMemFree(Some(path.0 as _));
                     }
                 }
                 if let Some(path) = matched {
@@ -497,15 +521,17 @@ pub fn apply_static_wallpaper_for_monitor(
                         FitMode::Span => DWPOS_SPAN,
                     };
                     if wallpaper
-                        .SetWallpaper(PCWSTR(path.0), PCWSTR(image.as_ptr()))
+                        .SetWallpaper(PCWSTR(path), PCWSTR(image.as_ptr()))
                         .is_ok()
                         && wallpaper.SetPosition(pos).is_ok()
                     {
+                        CoTaskMemFree(Some(path as _));
                         if initialized {
                             CoUninitialize();
                         }
                         return Ok(());
                     }
+                    CoTaskMemFree(Some(path as _));
                 }
             }
             if initialized {

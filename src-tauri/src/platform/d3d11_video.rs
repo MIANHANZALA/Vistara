@@ -271,6 +271,7 @@ float4 PSMain(VSOut i) : SV_Target {
         fit_cb: ID3D11Buffer,
         draw_lock: Mutex<()>,
         active_unpaused_streams: AtomicUsize,
+        context_lost: AtomicBool,
     }
 
     unsafe impl Send for SharedD3D11Context {}
@@ -438,6 +439,7 @@ float4 PSMain(VSOut i) : SV_Target {
                     fit_cb,
                     draw_lock: Mutex::new(()),
                     active_unpaused_streams: AtomicUsize::new(0),
+                    context_lost: AtomicBool::new(false),
                 })
             }
         }
@@ -730,6 +732,10 @@ float4 PSMain(VSOut i) : SV_Target {
 
                 let hr = self.swap_chain.Present(0, DXGI_PRESENT(0));
                 if hr.is_err() {
+                    let code = hr.0 as u32;
+                    if code == 0x887A0005 || code == 0x887A0007 {
+                        self.ctx.context_lost.store(true, Ordering::SeqCst);
+                    }
                     return Err(format!("SwapChain::Present: {hr:?}"));
                 }
             }
@@ -1417,12 +1423,29 @@ float4 PSMain(VSOut i) : SV_Target {
             &self,
             req: super::D3D11VideoAttachRequest<'_>,
         ) -> VistaraResult<isize> {
-            let stream_key =
-                std::fs::canonicalize(req.path).unwrap_or_else(|_| req.path.to_path_buf());
+            let path = std::fs::canonicalize(req.path).unwrap_or_else(|_| req.path.to_path_buf());
+            let stream_key = PathBuf::from(format!(
+                "{}@{}x",
+                path.display(),
+                (req.playback_speed.clamp(0.25, 4.0) * 100.0).round() as u32
+            ));
             let mut inner = self
                 .inner
                 .lock()
                 .map_err(|_| VistaraError::Platform("d3d11 video mutex poisoned".into()))?;
+            if inner
+                .ctx
+                .as_ref()
+                .is_some_and(|ctx| ctx.context_lost.load(Ordering::SeqCst))
+            {
+                let old = std::mem::take(&mut inner.monitors);
+                for (id, entry) in old {
+                    Self::unsubscribe_and_maybe_stop(&mut inner.streams, &entry.stream_key, &id);
+                    entry.host.destroy();
+                }
+                inner.streams.clear();
+                inner.ctx = None;
+            }
             let ctx = Self::ensure_ctx(&mut inner)?;
 
             let mut old_entry_to_destroy = None;
