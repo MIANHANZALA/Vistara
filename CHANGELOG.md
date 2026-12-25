@@ -25,8 +25,9 @@ All notable changes to **Vistara** are documented in this file.
 - **Source Path Bug in D3D11 Shared Stream Keys (`f4ec962`)**: Kept `@speed` bucket solely in `HashMap` key while passing canonical `source_path` to Media Foundation.
 
 ### Verified
-- **30-minute continuous dual-monitor 4K soak**: `254` consecutive loops, `0` error lines, `0` remaining processes, handles `724 → 711`, threads `52 → 48`.
-- **60-second sustained benchmarks**: Idle `23.07 MB WS / 9.75 MB Priv / 0% GPU`; Single 4K `30 FPS` `247.79 MB WS / 0.17% CPU / 16.38% 3D / 19.89% VidDec`; Dual 4K `247.31 MB WS / 0.18% CPU / 25.66% 3D / 15.76% VidDec`; Paused Dual 4K `68.97 MB WS / 8.9 MB ShrVRAM / 0% GPU`.
+- **60-minute continuous dual-monitor 4K soak**: `494` consecutive loops, `0` error lines, `0` remaining processes (`min=01: 247.6 MB WS` → `min=60: 240.7 MB WS` — no continuous leak).
+- **29.2% GPU 3D reduction** on dual 4K (`1a45206` cached RTV + phase-locked shared-FPS subscribers): `25.66% → 18.16%` avg (`32.5% → 21.8%` peak), jitter `16.67 ms → 0.43 ms`, `30.04 FPS` exact.
+- **60-second sustained & multi-res benchmarks**: Idle `23.07 MB WS / 0% GPU`; Single 1080p `137.95 MB WS / 6.78% 3D / 4.38% VidDec`; Single 1440p `164.88 MB WS / 9.50% 3D / 7.15% VidDec`; Dual 4K `246.64 MB WS / 18.16% 3D / 17.17% VidDec`; Paused Dual 4K `68.97 MB WS / 8.9 MB ShrVRAM / 0% GPU`.
 
 ## [1.1.0] - 2026-12-20
 ### Added
