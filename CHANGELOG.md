@@ -2,6 +2,32 @@
 
 All notable changes to **Vistara** are documented in this file.
 
+## [1.1.1] - 2026-12-25
+### Added
+- **Precise `FramePacer` & RAII `HighResTimerGuard` (`cpu_video.rs`, `d3d11_video.rs`)**:
+  - Lead-tolerance slot pacing decoupled from media PTS playback speed (`15.03 / 24.05 / 30.06 / 59.99 FPS` actual on `60 FPS` 4K source, `0.21–0.24 ms` avg jitter at 15/30/60 FPS, `0` late resyncs).
+  - Dynamic `winmm.dll` `timeBeginPeriod(1)` / `timeEndPeriod(1)` guard active only while unpaused and dropped immediately on pause/exit.
+  - Per-loop telemetry: `loop_count`, `frames_presented`, `frames_pacing_skipped`, `frames_late_resyncs`, `actual_fps`, `loop_elapsed_seconds`, `jitter_ms_avg`, `jitter_ms_max`.
+- **Per-Monitor Wallpaper Restoration (`BUG-12`, SQLite migration v4)**:
+  - Added non-destructive migration `v4` (`monitor_previous_wallpapers`) and per-monitor `IDesktopWallpaper` capture/restore with `CoTaskMemFree` cleanup on every COM `PWSTR`.
+- **Single-Instance Enforcement (`BUG-28`)**:
+  - Clean-room Win32 named mutex + wake event with retry loop on `ERROR_ALREADY_EXISTS`.
+- **Isolated Fault-Injection Test Suite**:
+  - Expanded Rust tests to **79 passed / 0 failed**, including local disposable HTTP `200`/`206`/`416` server tests, DB corruption recovery, disconnected monitor preservation, WorkerW backoff, and generation handshake tests.
+
+### Fixed
+- **All 38 Stabilization Audit Findings (`BUG-01..38`)** tracked in `docs/BUG_AUDIT_38.md`.
+- **Playback Speed vs FPS Decoupling (`BUG-01`)**: `PlaybackClock` obeys media PTS independently of monitor FPS caps.
+- **Transactional Multi-Monitor Apply & Rollback (`BUG-29`, `BUG-05`)**: Real `apply_generation` handshake, pre-commit validation, and rollback on host or DB write failures.
+- **D3D11 Device-Lost Context Rebuild (`BUG-04`)** & **Color Matrix/Range/HDR Handling (`BUG-24`)**.
+- **Downloads & Cache Safety (`BUG-20..22`, `BUG-33..38`)**: Collision-resistant SHA-256 cache keys, strict HTTP `206`/`416` validation (including rejecting `206` with no partial file), `permit_debt` dynamic concurrency enforcement, streaming 64 KB SHA-256 verification with `.corrupt` quarantine, atomic `.staging-{id}.{ext}` import staging, interrupted download recovery, and LRU `touch_cache_entry`.
+- **Frontend & IPC Safety (`BUG-13..19`, `BUG-30`, `BUG-32`)**: Fixed `save_wallpaper_customization` arg, synchronous `updateSettings` persistence with sequence guard against out-of-order reverts, `vistara.wallpaperMeta` persistence & readback, strict preset JSON validation rejecting unknown keys, React `ErrorBoundary`, and bulk Remove confirmation.
+- **Source Path Bug in D3D11 Shared Stream Keys (`f4ec962`)**: Kept `@speed` bucket solely in `HashMap` key while passing canonical `source_path` to Media Foundation.
+
+### Verified
+- **30-minute continuous dual-monitor 4K soak**: `254` consecutive loops, `0` error lines, `0` remaining processes, handles `724 → 711`, threads `52 → 48`.
+- **60-second sustained benchmarks**: Idle `23.07 MB WS / 9.75 MB Priv / 0% GPU`; Single 4K `30 FPS` `247.79 MB WS / 0.17% CPU / 16.38% 3D / 19.89% VidDec`; Dual 4K `247.31 MB WS / 0.18% CPU / 25.66% 3D / 15.76% VidDec`; Paused Dual 4K `68.97 MB WS / 8.9 MB ShrVRAM / 0% GPU`.
+
 ## [1.1.0] - 2026-12-20
 ### Added
 - **Native D3D11 + Media Foundation Zero-Copy Video Renderer (`d3d11_video.rs`)**:

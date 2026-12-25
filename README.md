@@ -22,7 +22,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/MIANHANZALA/Vistara/releases/latest"><strong>⬇ Download v1.1.0</strong></a> ·
+    <a href="https://github.com/MIANHANZALA/Vistara/releases/latest"><strong>⬇ Download v1.1.1</strong></a> ·
     <a href="#screenshots">Screenshots</a> ·
     <a href="#architecture">Architecture</a> ·
     <a href="#performance-benchmarks">Benchmarks</a> ·
@@ -36,7 +36,7 @@
 
 ## Why Vistara?
 
-Most desktop wallpaper engines either lock features behind paid storefronts or run a persistent Chromium browser process behind your desktop icons. **Vistara v1.1.0** combines a **native zero-copy D3D11 + Media Foundation hardware video renderer** with an **on-demand UI shell** that unloads completely when minimized or closed to the system tray.
+Most desktop wallpaper engines either lock features behind paid storefronts or run a persistent Chromium browser process behind your desktop icons. **Vistara v1.1.1** combines a **native zero-copy D3D11 + Media Foundation hardware video renderer** with an **on-demand UI shell** that unloads completely when minimized or closed to the system tray.
 
 - **~23 MB RAM & 0% GPU** when idle in the system tray.
 - **~28 MB app memory** (+ shared GPU 4K video buffers) during dual-monitor 4K MP4 playback.
