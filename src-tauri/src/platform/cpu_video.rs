@@ -192,7 +192,121 @@ pub fn compute_fit_rects(
 }
 
 pub fn compute_frame_interval(fps: u32) -> Duration {
-    Duration::from_secs_f64(1.0 / f64::from(fps.clamp(15, 144)))
+    Duration::from_secs_f64(1.0 / f64::from(fps.clamp(1, 240)))
+}
+
+#[derive(Debug, Clone)]
+pub struct FramePacer {
+    next_present_at: Option<std::time::Instant>,
+    pub target_fps: u32,
+}
+
+impl FramePacer {
+    pub fn new(target_fps: u32) -> Self {
+        let target_fps = target_fps.clamp(1, 240);
+        let _ = compute_frame_interval(target_fps);
+        Self {
+            next_present_at: None,
+            target_fps,
+        }
+    }
+    pub fn set_target_fps(&mut self, target_fps: u32) {
+        let target_fps = target_fps.clamp(1, 240);
+        if self.target_fps != target_fps {
+            self.target_fps = target_fps;
+            self.reset();
+        }
+    }
+    pub fn reset(&mut self) {
+        self.next_present_at = None;
+    }
+    pub fn should_present(&mut self, now: std::time::Instant) -> bool {
+        let interval = compute_frame_interval(self.target_fps);
+        let tolerance = (interval / 4).min(Duration::from_millis(4));
+        let Some(next) = self.next_present_at else {
+            self.next_present_at = Some(now + interval);
+            return true;
+        };
+        if now + tolerance >= next {
+            self.next_present_at = Some(if now > next + interval {
+                now + interval
+            } else {
+                next + interval
+            });
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(windows)]
+pub struct HighResTimerGuard {
+    module: isize,
+    end: unsafe extern "system" fn(u32) -> u32,
+}
+#[cfg(not(windows))]
+pub struct HighResTimerGuard;
+
+impl HighResTimerGuard {
+    pub fn new() -> Self {
+        #[cfg(windows)]
+        unsafe {
+            use std::ffi::c_void;
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn LoadLibraryW(name: *const u16) -> isize;
+                fn GetProcAddress(module: isize, name: *const u8) -> *mut c_void;
+                fn FreeLibrary(module: isize) -> i32;
+            }
+            let name: Vec<u16> = "winmm.dll".encode_utf16().chain(Some(0)).collect();
+            let module = LoadLibraryW(name.as_ptr());
+            if module != 0 {
+                let begin = GetProcAddress(module, c"timeBeginPeriod".as_ptr().cast());
+                let end = GetProcAddress(module, c"timeEndPeriod".as_ptr().cast());
+                if !begin.is_null() && !end.is_null() {
+                    let begin: unsafe extern "system" fn(u32) -> u32 = std::mem::transmute(begin);
+                    let end: unsafe extern "system" fn(u32) -> u32 = std::mem::transmute(end);
+                    if begin(1) == 0 {
+                        return Self { module, end };
+                    }
+                }
+                FreeLibrary(module);
+            }
+            Self {
+                module: 0,
+                end: noop_timer_end,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self
+        }
+    }
+}
+impl Default for HighResTimerGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+#[cfg(windows)]
+unsafe extern "system" fn noop_timer_end(_: u32) -> u32 {
+    0
+}
+#[cfg(windows)]
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.module != 0 {
+            unsafe {
+                (self.end)(1);
+                #[link(name = "kernel32")]
+                extern "system" {
+                    fn FreeLibrary(module: isize) -> i32;
+                }
+                FreeLibrary(self.module);
+            }
+        }
+    }
 }
 
 pub(crate) fn unsubscribe_matching<T>(subs: &mut Vec<T>, matches_monitor: impl Fn(&T) -> bool) {
@@ -233,6 +347,52 @@ mod playback_clock_tests {
         assert_eq!(clock.playback_speed, 4.0);
         clock.set_speed(0.0);
         assert_eq!(clock.playback_speed, 0.25);
+    }
+}
+
+#[cfg(test)]
+mod frame_pacer_tests {
+    use super::FramePacer;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn simulated_60_fps_source_holds_caps_without_drift() {
+        for fps in [15, 24, 30, 60] {
+            let mut pacer = FramePacer::new(fps);
+            let start = Instant::now();
+            let mut totals = [0usize; 10];
+            for tick in 0..600 {
+                let now = start + Duration::from_nanos((tick * 1_000_000_000u64) / 60);
+                if pacer.should_present(now) {
+                    totals[(tick / 60) as usize] += 1;
+                }
+            }
+            for count in totals {
+                assert!(
+                    (count as i32 - fps as i32).abs() <= 1,
+                    "{fps} FPS produced {count} frames in a simulated second"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn early_frame_inside_tolerance_uses_current_slot() {
+        let mut pacer = FramePacer::new(30);
+        let start = Instant::now();
+        assert!(pacer.should_present(start));
+        assert!(pacer.should_present(start + Duration::from_millis(32)));
+    }
+
+    #[test]
+    fn reset_and_long_stall_do_not_catch_up_in_a_burst() {
+        let mut pacer = FramePacer::new(30);
+        let start = Instant::now();
+        assert!(pacer.should_present(start));
+        pacer.reset();
+        assert!(pacer.should_present(start + Duration::from_secs(10)));
+        assert!(!pacer.should_present(start + Duration::from_secs(10) + Duration::from_millis(1)));
+        assert!(pacer.should_present(start + Duration::from_secs(11)));
     }
 }
 
@@ -574,7 +734,7 @@ mod win_impl {
         paused: bool,
         target_fps: u32,
         playback_speed: f32,
-        last_presented: Instant,
+        pacer: super::FramePacer,
         on_diag: DiagCallback,
     }
 
@@ -818,6 +978,7 @@ mod win_impl {
         let mut fps_frames = 0u32;
         let mut measured_fps = 0.0f32;
         let mut reported_first_frame = false;
+        let mut timer_guard: Option<super::HighResTimerGuard> = None;
 
         loop {
             if ctrl.stop.load(Ordering::SeqCst) {
@@ -842,6 +1003,7 @@ mod win_impl {
                         break spd;
                     }
                     drop(guard);
+                    timer_guard.take();
                     clock.set_paused(true);
                     emit_paused_to_subs(ctrl, width, height);
                     guard = ctrl.subs.lock().map_err(|_| "stream mutex poisoned")?;
@@ -856,6 +1018,9 @@ mod win_impl {
                     }
                 }
             };
+            if timer_guard.is_none() {
+                timer_guard = Some(super::HighResTimerGuard::new());
+            }
             clock.set_paused(false);
             if (clock.playback_speed - active_speed).abs() > 0.001 {
                 clock.set_speed(active_speed);
@@ -913,18 +1078,28 @@ mod win_impl {
 
             // BUG-23: Skip BGRA copy if no unpaused subscriber is due for a frame.
             let now = Instant::now();
-            let any_due = ctrl
+            let due_monitors: std::collections::HashSet<String> = ctrl
                 .subs
                 .lock()
                 .map(|subs| {
-                    subs.iter().any(|s| {
-                        !s.paused
-                            && now.duration_since(s.last_presented)
-                                >= compute_frame_interval(s.target_fps)
-                    })
+                    subs.iter()
+                        .filter(|s| !s.paused)
+                        .filter(|s| {
+                            // Pacers are advanced in the presentation pass below.
+                            s.pacer
+                                .next_present_at
+                                .map(|next| {
+                                    now + (compute_frame_interval(s.target_fps) / 4)
+                                        .min(Duration::from_millis(4))
+                                        >= next
+                                })
+                                .unwrap_or(true)
+                        })
+                        .map(|s| s.monitor_id.clone())
+                        .collect()
                 })
-                .unwrap_or(false);
-            if !any_due {
+                .unwrap_or_default();
+            if due_monitors.is_empty() {
                 continue;
             }
 
@@ -979,10 +1154,9 @@ mod win_impl {
             if let Ok(mut subs) = ctrl.subs.lock() {
                 for s in subs.iter_mut() {
                     if !s.paused
-                        && now.duration_since(s.last_presented)
-                            >= compute_frame_interval(s.target_fps)
+                        && due_monitors.contains(&s.monitor_id)
+                        && s.pacer.should_present(now)
                     {
-                        s.last_presented = now;
                         if let Ok(mut ps) = s.paint_state.lock() {
                             ps.frame = Some(Arc::clone(&frame));
                         }
@@ -1090,7 +1264,7 @@ mod win_impl {
                 if let Some(entry) = state.hosts.get_mut(req.monitor_id) {
                     entry.fit_mode = req.fit_mode;
                     entry.paused = req.paused;
-                    entry.target_fps = req.target_fps.clamp(15, 144);
+                    entry.target_fps = req.target_fps.clamp(1, 240);
                     entry.wallpaper_id = req.wallpaper_id.to_string();
                     entry.on_diag = Arc::clone(&req.on_diag);
                     entry.host.set_fit_mode(req.fit_mode);
@@ -1108,8 +1282,12 @@ mod win_impl {
                                 subs.iter_mut().find(|s| s.monitor_id == req.monitor_id)
                             {
                                 sub.generation = req.generation;
+                                if sub.paused != req.paused {
+                                    sub.pacer.reset();
+                                }
                                 sub.paused = req.paused;
-                                sub.target_fps = req.target_fps.clamp(15, 144);
+                                sub.pacer.set_target_fps(req.target_fps);
+                                sub.target_fps = req.target_fps.clamp(1, 240);
                                 sub.playback_speed = req.playback_speed.clamp(0.25, 4.0);
                                 sub.wallpaper_id = req.wallpaper_id.to_string();
                                 sub.on_diag = Arc::clone(&req.on_diag);
@@ -1168,9 +1346,9 @@ mod win_impl {
                     hwnd,
                     paint_state,
                     paused: req.paused,
-                    target_fps: req.target_fps.clamp(15, 144),
+                    target_fps: req.target_fps.clamp(1, 240),
                     playback_speed: req.playback_speed.clamp(0.25, 4.0),
-                    last_presented: Instant::now() - Duration::from_secs(1),
+                    pacer: super::FramePacer::new(req.target_fps),
                     on_diag: Arc::clone(&req.on_diag),
                 });
             }
@@ -1184,7 +1362,7 @@ mod win_impl {
                     wallpaper_id: req.wallpaper_id.to_string(),
                     fit_mode: req.fit_mode,
                     paused: req.paused,
-                    target_fps: req.target_fps.clamp(15, 144),
+                    target_fps: req.target_fps.clamp(1, 240),
                     on_diag: req.on_diag,
                 },
             );
@@ -1242,7 +1420,7 @@ mod win_impl {
             paused: bool,
             target_fps: u32,
         ) {
-            let clamped = target_fps.clamp(15, 144);
+            let clamped = target_fps.clamp(1, 240);
             if let Ok(mut state) = self.inner.lock() {
                 let stream_key = if let Some(entry) = state.hosts.get_mut(monitor_id) {
                     entry.fit_mode = fit_mode;
@@ -1258,8 +1436,12 @@ mod win_impl {
                         if let Ok(mut subs) = stream.control.subs.lock() {
                             if let Some(sub) = subs.iter_mut().find(|s| s.monitor_id == monitor_id)
                             {
+                                if sub.paused != paused {
+                                    sub.pacer.reset();
+                                }
                                 sub.paused = paused;
                                 sub.target_fps = clamped;
+                                sub.pacer.set_target_fps(clamped);
                             }
                         }
                         stream.control.wake.notify_all();
@@ -1293,6 +1475,12 @@ mod win_impl {
                 for stream in state.streams.values() {
                     if let Ok(mut subs) = stream.control.subs.lock() {
                         for sub in subs.iter_mut() {
+                            if sub.paused != paused {
+                                sub.pacer.reset();
+                            }
+                            if sub.paused != paused {
+                                sub.pacer.reset();
+                            }
                             sub.paused = paused;
                         }
                     }
@@ -1509,8 +1697,8 @@ mod tests {
 
     #[test]
     fn frame_interval_clamps_fps() {
-        assert_eq!(compute_frame_interval(1), compute_frame_interval(15));
-        assert_eq!(compute_frame_interval(240), compute_frame_interval(144));
+        assert_eq!(compute_frame_interval(0), compute_frame_interval(1));
+        assert_eq!(compute_frame_interval(241), compute_frame_interval(240));
         assert!(compute_frame_interval(30) > compute_frame_interval(60));
     }
 

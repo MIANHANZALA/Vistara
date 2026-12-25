@@ -871,9 +871,11 @@ float4 PSMain(VSOut i) : SV_Target {
         paused: bool,
         target_fps: u32,
         playback_speed: f32,
-        last_presented: Instant,
+        pacer: crate::platform::cpu_video::FramePacer,
         on_diag: DiagCallback,
     }
+
+    type PresentTarget = (Arc<Mutex<D3D11Presenter>>, FitMode);
 
     struct StreamControl {
         stop: AtomicBool,
@@ -1141,7 +1143,12 @@ float4 PSMain(VSOut i) : SV_Target {
         let mut loop_started = Instant::now();
         let mut loop_count = 0u64;
         let mut frames_presented = 0u64;
-        let mut frames_skipped = 0u64;
+        let mut frames_pacing_skipped = 0u64;
+        let mut frames_late_dropped = 0u64;
+        let mut inter_present_total = 0.0f64;
+        let mut jitter_ms_max = 0.0f64;
+        let mut previous_present: Option<Instant> = None;
+        let mut timer_guard: Option<crate::platform::cpu_video::HighResTimerGuard> = None;
 
         loop {
             if ctrl.stop.load(Ordering::SeqCst) {
@@ -1163,6 +1170,7 @@ float4 PSMain(VSOut i) : SV_Target {
                         break spd;
                     }
                     drop(guard);
+                    timer_guard.take();
                     clock.set_paused(true);
                     shared_nv12 = None;
                     reader = None;
@@ -1188,6 +1196,9 @@ float4 PSMain(VSOut i) : SV_Target {
                     }
                 }
             };
+            if timer_guard.is_none() {
+                timer_guard = Some(crate::platform::cpu_video::HighResTimerGuard::new());
+            }
             if stream_paused {
                 let (reopened, w, h, params, _path) = open_hw_source_reader(ctx, path)?;
                 width = w;
@@ -1236,10 +1247,21 @@ float4 PSMain(VSOut i) : SV_Target {
                 clock.reset(0);
                 clock_initialized = false;
                 loop_count += 1;
-                tracing::info!(path = %path.display(), loop_count, frames_presented, frames_skipped, loop_elapsed_seconds = loop_started.elapsed().as_secs_f64(), "D3D11 video loop wrapped");
+                let loop_elapsed_seconds = loop_started.elapsed().as_secs_f64();
+                let actual_fps = frames_presented as f64 / loop_elapsed_seconds.max(f64::EPSILON);
+                let jitter_ms_avg = if frames_presented > 1 {
+                    inter_present_total / (frames_presented - 1) as f64
+                } else {
+                    0.0
+                };
+                tracing::info!(path = %path.display(), loop_count, frames_presented, frames_pacing_skipped, frames_late_dropped, actual_fps, loop_elapsed_seconds, jitter_ms_avg, jitter_ms_max, "D3D11 video loop wrapped");
                 loop_started = Instant::now();
                 frames_presented = 0;
-                frames_skipped = 0;
+                frames_pacing_skipped = 0;
+                frames_late_dropped = 0;
+                inter_present_total = 0.0;
+                jitter_ms_max = 0.0;
+                previous_present = None;
                 continue;
             }
 
@@ -1262,31 +1284,34 @@ float4 PSMain(VSOut i) : SV_Target {
                         thread::sleep(Duration::from_secs_f64(wait_secs));
                     }
                 } else if delta_100ns < -1_000_000 {
+                    frames_late_dropped += 1;
                     clock.reset(timestamp_100ns.max(0));
                 }
             }
 
             // BUG-23: Check independent per-monitor FPS presentation readiness.
             let now = Instant::now();
-            let targets: Vec<(Arc<Mutex<D3D11Presenter>>, FitMode)> = ctrl
+            let (targets, active_interval): (Vec<PresentTarget>, Duration) = ctrl
                 .subs
                 .lock()
                 .map(|mut subs| {
-                    subs.iter_mut()
-                        .filter(|s| {
-                            !s.paused
-                                && now.duration_since(s.last_presented)
-                                    >= compute_frame_interval(s.target_fps)
+                    let active_interval = subs
+                        .iter()
+                        .find(|s| !s.paused)
+                        .map(|s| compute_frame_interval(s.target_fps))
+                        .unwrap_or_else(|| compute_frame_interval(30));
+                    let targets = subs
+                        .iter_mut()
+                        .filter_map(|s| {
+                            (!s.paused && s.pacer.should_present(now))
+                                .then(|| (Arc::clone(&s.presenter), s.fit_mode))
                         })
-                        .map(|s| {
-                            s.last_presented = now;
-                            (Arc::clone(&s.presenter), s.fit_mode)
-                        })
-                        .collect()
+                        .collect::<Vec<_>>();
+                    (targets, active_interval)
                 })
                 .unwrap_or_default();
             if targets.is_empty() && reported_first_frame {
-                frames_skipped += 1;
+                frames_pacing_skipped += 1;
                 continue;
             }
 
@@ -1361,6 +1386,15 @@ float4 PSMain(VSOut i) : SV_Target {
             }
             if any_presented {
                 frames_presented += 1;
+                if let Some(previous) = previous_present {
+                    let delta_ms = (now.duration_since(previous).as_secs_f64()
+                        - active_interval.as_secs_f64())
+                    .abs()
+                        * 1000.0;
+                    inter_present_total += delta_ms;
+                    jitter_ms_max = jitter_ms_max.max(delta_ms);
+                }
+                previous_present = Some(now);
                 if let Some(tx) = ready_tx.take() {
                     let _ = tx.try_send(Ok(()));
                 }
@@ -1489,7 +1523,7 @@ float4 PSMain(VSOut i) : SV_Target {
                 entry.wallpaper_id = req.wallpaper_id.to_string();
                 entry.fit_mode = req.fit_mode;
                 entry.paused = req.paused;
-                entry.target_fps = req.target_fps.clamp(15, 144);
+                entry.target_fps = req.target_fps.clamp(1, 240);
                 entry.on_diag = Arc::clone(&req.on_diag);
                 let presenter = Arc::clone(&entry.host.presenter);
                 let hwnd = entry.host.hwnd;
@@ -1519,9 +1553,9 @@ float4 PSMain(VSOut i) : SV_Target {
                             presenter,
                             fit_mode: req.fit_mode,
                             paused: req.paused,
-                            target_fps: req.target_fps.clamp(15, 144),
+                            target_fps: req.target_fps.clamp(1, 240),
                             playback_speed: req.playback_speed.clamp(0.25, 4.0),
-                            last_presented: Instant::now() - Duration::from_secs(1),
+                            pacer: crate::platform::cpu_video::FramePacer::new(req.target_fps),
                             on_diag: Arc::clone(&req.on_diag),
                         },
                     )?;
@@ -1532,8 +1566,12 @@ float4 PSMain(VSOut i) : SV_Target {
                             sub.generation = req.generation;
                             sub.wallpaper_id = req.wallpaper_id.to_string();
                             sub.fit_mode = req.fit_mode;
+                            if sub.paused != req.paused {
+                                sub.pacer.reset();
+                            }
                             sub.paused = req.paused;
-                            sub.target_fps = req.target_fps.clamp(15, 144);
+                            sub.target_fps = req.target_fps.clamp(1, 240);
+                            sub.pacer.set_target_fps(req.target_fps);
                             sub.playback_speed = req.playback_speed.clamp(0.25, 4.0);
                             sub.on_diag = Arc::clone(&req.on_diag);
                         }
@@ -1559,9 +1597,9 @@ float4 PSMain(VSOut i) : SV_Target {
                         presenter,
                         fit_mode: req.fit_mode,
                         paused: req.paused,
-                        target_fps: req.target_fps.clamp(15, 144),
+                        target_fps: req.target_fps.clamp(1, 240),
                         playback_speed: req.playback_speed.clamp(0.25, 4.0),
-                        last_presented: Instant::now() - Duration::from_secs(1),
+                        pacer: crate::platform::cpu_video::FramePacer::new(req.target_fps),
                         on_diag: Arc::clone(&req.on_diag),
                     },
                 ) {
@@ -1576,7 +1614,7 @@ float4 PSMain(VSOut i) : SV_Target {
                         wallpaper_id: req.wallpaper_id.to_string(),
                         fit_mode: req.fit_mode,
                         paused: req.paused,
-                        target_fps: req.target_fps.clamp(15, 144),
+                        target_fps: req.target_fps.clamp(1, 240),
                         on_diag: req.on_diag,
                     },
                 );
@@ -1672,7 +1710,7 @@ float4 PSMain(VSOut i) : SV_Target {
         }
 
         pub fn update_settings(&self, monitor_id: &str, fit_mode: FitMode, target_fps: u32) {
-            let fps = target_fps.clamp(15, 144);
+            let fps = target_fps.clamp(1, 240);
             if let Ok(mut inner) = self.inner.lock() {
                 let key = if let Some(entry) = inner.monitors.get_mut(monitor_id) {
                     entry.fit_mode = fit_mode;
@@ -1688,6 +1726,7 @@ float4 PSMain(VSOut i) : SV_Target {
                             {
                                 sub.fit_mode = fit_mode;
                                 sub.target_fps = fps;
+                                sub.pacer.set_target_fps(fps);
                             }
                         }
                         stream.control.wake.notify_all();
@@ -1726,6 +1765,9 @@ float4 PSMain(VSOut i) : SV_Target {
                         if let Ok(mut subs) = stream.control.subs.lock() {
                             if let Some(sub) = subs.iter_mut().find(|s| s.monitor_id == monitor_id)
                             {
+                                if sub.paused != paused {
+                                    sub.pacer.reset();
+                                }
                                 sub.paused = paused;
                             }
                         }
@@ -1749,6 +1791,9 @@ float4 PSMain(VSOut i) : SV_Target {
                 for stream in inner.streams.values() {
                     if let Ok(mut subs) = stream.control.subs.lock() {
                         for sub in subs.iter_mut() {
+                            if sub.paused != paused {
+                                sub.pacer.reset();
+                            }
                             sub.paused = paused;
                         }
                     }
