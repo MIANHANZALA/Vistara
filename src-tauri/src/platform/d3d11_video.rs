@@ -561,6 +561,7 @@ float4 PSMain(VSOut i) : SV_Target {
         _dcomp_target: IDCompositionTarget,
         _dcomp_visual: IDCompositionVisual,
         swap_chain: IDXGISwapChain1,
+        rtv: Option<ID3D11RenderTargetView>,
         width: u32,
         height: u32,
     }
@@ -619,11 +620,23 @@ float4 PSMain(VSOut i) : SV_Target {
                     .Commit()
                     .map_err(|e| VistaraError::Platform(format!("DComp::Commit: {e}")))?;
 
+                let back_buffer: ID3D11Texture2D = swap_chain
+                    .GetBuffer(0)
+                    .map_err(|e| VistaraError::Platform(format!("SwapChain::GetBuffer(0): {e}")))?;
+                let mut rtv = None;
+                ctx.device
+                    .CreateRenderTargetView(&back_buffer, None, Some(&mut rtv))
+                    .map_err(|e| VistaraError::Platform(format!("CreateRenderTargetView: {e}")))?;
+                let rtv = rtv.ok_or_else(|| {
+                    VistaraError::Platform("CreateRenderTargetView returned null".into())
+                })?;
+
                 Ok(Self {
                     ctx,
                     _dcomp_target: target,
                     _dcomp_visual: visual,
                     swap_chain,
+                    rtv: Some(rtv),
                     width: w,
                     height: h,
                 })
@@ -637,9 +650,26 @@ float4 PSMain(VSOut i) : SV_Target {
                 return Ok(());
             }
             unsafe {
+                let _draw_guard = self
+                    .ctx
+                    .draw_lock
+                    .lock()
+                    .map_err(|_| "d3d11 draw mutex poisoned")?;
+                self.ctx.context.OMSetRenderTargets(Some(&[None]), None);
+                self.rtv = None;
                 self.swap_chain
                     .ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0))
                     .map_err(|e| format!("ResizeBuffers: {e}"))?;
+                let back_buffer: ID3D11Texture2D = self
+                    .swap_chain
+                    .GetBuffer(0)
+                    .map_err(|e| format!("SwapChain::GetBuffer(0): {e}"))?;
+                let mut rtv = None;
+                self.ctx
+                    .device
+                    .CreateRenderTargetView(&back_buffer, None, Some(&mut rtv))
+                    .map_err(|e| format!("CreateRenderTargetView: {e}"))?;
+                self.rtv = Some(rtv.ok_or("CreateRenderTargetView returned null")?);
             }
             self.width = w;
             self.height = h;
@@ -683,16 +713,19 @@ float4 PSMain(VSOut i) : SV_Target {
                 .map_err(|_| "d3d11 draw mutex poisoned")?;
 
             unsafe {
-                let back_buffer: ID3D11Texture2D = self
-                    .swap_chain
-                    .GetBuffer(0)
-                    .map_err(|e| format!("SwapChain::GetBuffer(0): {e}"))?;
-                let mut rtv: Option<ID3D11RenderTargetView> = None;
-                self.ctx
-                    .device
-                    .CreateRenderTargetView(&back_buffer, None, Some(&mut rtv))
-                    .map_err(|e| format!("CreateRenderTargetView: {e}"))?;
-                let rtv = rtv.ok_or("CreateRenderTargetView returned null")?;
+                if self.rtv.is_none() {
+                    let back_buffer: ID3D11Texture2D = self
+                        .swap_chain
+                        .GetBuffer(0)
+                        .map_err(|e| format!("SwapChain::GetBuffer(0): {e}"))?;
+                    let mut rtv = None;
+                    self.ctx
+                        .device
+                        .CreateRenderTargetView(&back_buffer, None, Some(&mut rtv))
+                        .map_err(|e| format!("CreateRenderTargetView: {e}"))?;
+                    self.rtv = Some(rtv.ok_or("CreateRenderTargetView returned null")?);
+                }
+                let rtv = self.rtv.as_ref().ok_or("RTV unavailable")?.clone();
 
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 self.ctx
@@ -753,6 +786,7 @@ float4 PSMain(VSOut i) : SV_Target {
         }
 
         fn release_resources(&mut self) {
+            self.rtv = None;
             // BUG-06: Do not call ctx.trim() unconditionally when releasing a single monitor;
             // D3D11VideoManager trims only when all monitors are paused or removed.
         }
@@ -1633,7 +1667,7 @@ float4 PSMain(VSOut i) : SV_Target {
             streams: &mut HashMap<PathBuf, Arc<SharedD3D11DecodeStream>>,
             key: PathBuf,
             source_path: PathBuf,
-            sub: StreamSub,
+            mut sub: StreamSub,
         ) -> VistaraResult<()> {
             // BUG-07: evict dead/exited decoder streams before reusing.
             if streams
@@ -1648,6 +1682,12 @@ float4 PSMain(VSOut i) : SV_Target {
             if let Some(stream) = streams.get(&key) {
                 if let Ok(mut subs) = stream.control.subs.lock() {
                     unsubscribe_matching(&mut subs, |s| s.monitor_id == sub.monitor_id);
+                    if let Some(existing) = subs
+                        .iter()
+                        .find(|existing| !existing.paused && existing.target_fps == sub.target_fps)
+                    {
+                        sub.pacer.sync_phase_from(&existing.pacer);
+                    }
                     subs.push(sub);
                 }
                 stream.control.wake.notify_all();

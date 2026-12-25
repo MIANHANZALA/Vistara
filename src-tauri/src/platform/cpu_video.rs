@@ -220,6 +220,11 @@ impl FramePacer {
     pub fn reset(&mut self) {
         self.next_present_at = None;
     }
+    pub fn sync_phase_from(&mut self, other: &FramePacer) {
+        if self.target_fps == other.target_fps {
+            self.next_present_at = other.next_present_at;
+        }
+    }
     pub fn should_present(&mut self, now: std::time::Instant) -> bool {
         let interval = compute_frame_interval(self.target_fps);
         let tolerance = (interval / 4).min(Duration::from_millis(4));
@@ -237,6 +242,30 @@ impl FramePacer {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod frame_pacer_sync_tests {
+    use super::FramePacer;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn sync_phase_from_copies_matching_fps_and_ignores_mismatch() {
+        let now = Instant::now();
+        let mut source = FramePacer::new(30);
+        assert!(source.should_present(now));
+
+        let mut matching = FramePacer::new(30);
+        matching.should_present(now + Duration::from_millis(3));
+        matching.sync_phase_from(&source);
+        assert!(!matching.should_present(now + Duration::from_millis(5)));
+
+        let mut mismatched = FramePacer::new(60);
+        mismatched.should_present(now + Duration::from_millis(3));
+        let before = mismatched.clone();
+        mismatched.sync_phase_from(&source);
+        assert_eq!(mismatched.next_present_at, before.next_present_at);
     }
 }
 
