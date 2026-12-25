@@ -13,20 +13,20 @@ Complete setup guide for both **Windows users** and **developers**.
 
 ### 1. Download Vistara
 Download your preferred package from the [latest GitHub Release](https://github.com/MIANHANZALA/Vistara/releases/latest):
-- **NSIS Installer (Recommended):** `Vistara_1.1.0_x64-setup.exe`
-- **WiX MSI Installer:** `Vistara_1.1.0_x64_en-US.msi`
+- **NSIS Installer (Recommended):** `Vistara_1.1.1_x64-setup.exe`
+- **WiX MSI Installer:** `Vistara_1.1.1_x64_en-US.msi`
 - **Portable Executable:** `vistara.exe`
 - **Checksums:** `SHA256SUMS.txt`
 
 Verify the SHA-256 hash in PowerShell before running:
 ```powershell
-Get-FileHash .\Vistara_1.1.0_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Vistara_1.1.1_x64-setup.exe -Algorithm SHA256
 ```
 
 ### 2. Install & Launch
-- **NSIS Setup:** Run `Vistara_1.1.0_x64-setup.exe`. Installs per-user to `%LOCALAPPDATA%\Vistara\vistara.exe` and creates Start Menu / Desktop shortcuts.
-  - Silent install or upgrade: `.\Vistara_1.1.0_x64-setup.exe /S`
-- **WiX MSI:** Run `Vistara_1.1.0_x64_en-US.msi` for standard Windows Installer deployment.
+- **NSIS Setup:** Run `Vistara_1.1.1_x64-setup.exe`. Installs per-user to `%LOCALAPPDATA%\Vistara\vistara.exe` and creates Start Menu / Desktop shortcuts.
+  - Silent install or upgrade: `.\Vistara_1.1.1_x64-setup.exe /S`
+- **WiX MSI:** Run `Vistara_1.1.1_x64_en-US.msi` for standard Windows Installer deployment.
 - **Portable EXE:** Place `vistara.exe` in any writable folder and double-click to launch. No installer required.
   - Start directly in the system tray: `.\vistara.exe --minimized`
 

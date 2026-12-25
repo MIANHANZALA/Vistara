@@ -28,7 +28,7 @@ On **integrated GPUs** (no dedicated VRAM), Windows maps GPU video textures and 
 - After changing display scaling or rearranging monitors in Windows Settings, Vistara automatically reconciles `WorkerW` geometry; if a display still looks offset, click **Refresh** in **Monitors**.
 
 ## Blank Page (`localhost refused to connect`)
-This only happens if someone runs an unbundled dev binary directly. Always install using `Vistara_1.1.0_x64-setup.exe`, `Vistara_1.1.0_x64_en-US.msi`, or the release `vistara.exe` built via `npm run tauri:build`.
+This only happens if someone runs an unbundled dev binary directly. Always install using `Vistara_1.1.1_x64-setup.exe`, `Vistara_1.1.1_x64_en-US.msi`, or the release `vistara.exe` built via `npm run tauri:build`.
 
 ## Removing a Wallpaper vs Deleting from Library
 - **Remove from Desktop** stops the live host, frees GPU memory, and restores your previous static Windows wallpaper. It **never** deletes your imported file or library record.

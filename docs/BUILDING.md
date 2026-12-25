@@ -80,8 +80,8 @@ npm run tauri:build
 
 Outputs:
 - Portable executable: `src-tauri/target/release/vistara.exe`
-- NSIS installer: `src-tauri/target/release/bundle/nsis/Vistara_1.1.0_x64-setup.exe`
-- WiX MSI installer: `src-tauri/target/release/bundle/msi/Vistara_1.1.0_x64_en-US.msi`
+- NSIS installer: `src-tauri/target/release/bundle/nsis/Vistara_1.1.1_x64-setup.exe`
+- WiX MSI installer: `src-tauri/target/release/bundle/msi/Vistara_1.1.1_x64_en-US.msi`
 
 Generate `SHA256SUMS.txt`:
 ```powershell

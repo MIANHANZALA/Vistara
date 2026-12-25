@@ -39,8 +39,9 @@
 Most desktop wallpaper engines either lock features behind paid storefronts or run a persistent Chromium browser process behind your desktop icons. **Vistara v1.1.1** combines a **native zero-copy D3D11 + Media Foundation hardware video renderer** with an **on-demand UI shell** that unloads completely when minimized or closed to the system tray.
 
 - **~23 MB RAM & 0% GPU** when idle in the system tray.
-- **~28 MB app memory** (+ shared GPU 4K video buffers) during dual-monitor 4K MP4 playback.
-- **0.08% CPU** across 32 logical cores during dual-monitor 4K hardware playback.
+- **Exact `15 / 24 / 30 / 60 FPS` frame pacing** (`0.21–0.24 ms` avg jitter at 15/30/60 FPS, `0` late resyncs) decoupled from playback speed.
+- **~18.2% GPU 3D & 0.24% CPU** (across 32 logical cores) during **dual-monitor 4K** hardware playback, with **29.2% lower GPU 3D** than pre-opt builds.
+- **60-minute continuous dual-4K soak verified** (`494` loops, `0` errors, `0` leaked processes).
 - **Single `vistara.exe` process** — zero WebView2 subprocesses while playing native video wallpapers.
 
 ---
@@ -69,10 +70,11 @@ Most desktop wallpaper engines either lock features behind paid storefronts or r
 
 ## Key Features
 
-- **Native Hardware Video Renderer (v1.1.0)**
-  - Clean-room **Direct3D 11 + Media Foundation + DirectComposition** zero-copy pipeline (`MFCreateDXGIDeviceManager` → GPU-resident `NV12` `ID3D11Texture2D` → shared `NV12 → BGRA` BT.709 HLSL shader → `DXGI_SWAP_EFFECT_FLIP_DISCARD` swap chain attached to `WorkerW`).
-  - Dual-monitor playback of the same video **shares a single hardware decoder and single GPU `NV12` texture**.
-  - Automatic fallback to **CPU-only Media Foundation + Win32 GDI** (`WS_EX_LAYERED` for Windows 11 24H2+) and then **WebView2** for unsupported formats, shaders, or HTML plugins.
+- **Native Hardware Video Renderer (`v1.1.1`)**
+  - Clean-room **Direct3D 11 + Media Foundation + DirectComposition** zero-copy pipeline (`MFCreateDXGIDeviceManager` → GPU-resident `NV12` `ID3D11Texture2D` → shared `NV12 → BGRA` BT.601/BT.709/BT.2020 HLSL shader → cached `ID3D11RenderTargetView` + `DXGI_SWAP_EFFECT_FLIP_DISCARD` swap chain attached to `WorkerW`).
+  - Lead-tolerance **`FramePacer`** + RAII **`HighResTimerGuard`** (`winmm.dll` `timeBeginPeriod(1)` active only while unpaused) locks presentation to `15 / 24 / 30 / 60 FPS` independently of media PTS playback speed.
+  - Dual-monitor playback of the same video **shares a single hardware decoder and single GPU `NV12` texture**, phase-locking matching FPS caps to cut `CopySubresourceRegion` work in half.
+  - Automatic fallback to **CPU-only Media Foundation + Win32 GDI** (`WS_EX_LAYERED` for Windows 11 24H2+) and then **WebView2** for unsupported formats, shaders, unmuted audio, CSS filters, or HTML plugins.
 - **On-Demand UI Shell (Phase 1 Lifecycle)**
   - Both **minimizing (`_`)** and **closing (`X`)** the main window destroy the WebView2 UI process tree immediately when *Minimize to System Tray* is enabled, freeing ~660 MB while live wallpapers keep running uninterrupted.
   - Left-click the system tray icon or choose **Open Vistara** to recreate the UI on demand.
@@ -133,22 +135,32 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full details on window life
 
 ## Performance Benchmarks
 
-Measured on Windows 11 Build 26300 (x64, 32 logical threads, integrated GPU with `0.0 MB` dedicated VRAM) using the installed production binary (`--minimized`) with a **3840×2176 @ 30 FPS MP4** on `DISPLAY1` (`2560×1600`) and `DISPLAY5` (`1920×1080`):
+Measured on **Windows 11 Build 26300** (x64, 32 logical CPUs, integrated GPU with `0.0 MB` dedicated VRAM) using the installed **`v1.1.1`** production binary (`--minimized`) on `DISPLAY1` (`2560×1600`) and `DISPLAY5` (`1920×1080`):
 
-| Scenario | Renderer | Procs (WebView2) | Total WS | Private | Shared VRAM | App-Only WS* | CPU (32 logical) | GPU 3D / VidDec |
-|---|---|---:|---:|---:|---:|---:|---:|---|
-| **Idle (Tray)** | **v1.1.0 D3D11** | **1 (0)** | **23.0 MB** | **8.9 MB** | **0.0 MB** | **23.0 MB** | **0.00%** | **0.0% / 0.0%** |
-| **Paused Dual 4K** | **v1.1.0 D3D11** | **1 (0)** | **66.9 MB** | **75.8 MB** | **8.9 MB** | **58.0 MB** | **0.00%** | **0.0% / 0.0%** |
-| **1-Monitor 4K** | Phase 1 (WebView2) | 7 (6) | 565.3 MB | 319.9 MB | 322.6 MB | 242.7 MB | — | 10% / 21% |
-| **1-Monitor 4K** | CPU-only GDI | 1 (0) | 848.4 MB | 889.6 MB | 0.0 MB | 848.4 MB | 7.30% | 0.0% / 0.0% |
-| **1-Monitor 4K** | **v1.1.0 D3D11 (NV12)** | **1 (0)** | **254.3 MB** | **251.2 MB** | **201.3 MB** | **53.0 MB** | **0.11%** | **18.2% / 10.3%** |
-| **Dual-Monitor 4K** | Phase 1 (WebView2) | 8 (7) | 757.4 MB | 477.8 MB | 579.8 MB | 177.6 MB | — | 16% / 41% |
-| **Dual-Monitor 4K** | CPU-only GDI | 1 (0) | 821.3 MB | 886.9 MB | 0.0 MB | 821.3 MB | 7.50% | 0.0% / 0.0% |
-| **Dual-Monitor 4K** | **v1.1.0 D3D11 (NV12)** | **1 (0)** | **246.6 MB** | **250.9 MB** | **218.6 MB** | **28.0 MB** | **0.08%** | **19.2% / 10.1%** |
+| Scenario | Procs (WebView2) | WS Avg / Peak | Private Avg | Shared VRAM | CPU (32 logical) | GPU 3D Avg | VidDec Avg | Copy | Actual FPS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Idle (Tray, 60s)** | **1 (0)** | **23.07 / 23.10 MB** | **9.75 MB** | **0.0 MB** | **0.00%** | **0.00%** | **0.00%** | **0%** | — |
+| **Paused Dual 4K (60s)** | **1 (0)** | **68.97 / 69.00 MB** | **76.33 MB** | **8.9 MB** | **0.00%** | **0.00%** | **0.00%** | **0%** | — |
+| **Single 1080p @ 30 FPS** | 1 (0) | 137.95 / 138.1 MB | 129.17 MB | 93.8 MB | 0.11% | 6.78% | 4.38% | 0% | **29.99** |
+| **Single 1440p @ 30 FPS** | 1 (0) | 164.88 / 165.0 MB | 155.88 MB | 117.4 MB | 0.12% | 9.50% | 7.15% | 0% | **29.99** |
+| **Dual Different (`1080p + alt`)** | 1 (0) | 186.58 / 186.6 MB | 178.58 MB | 153.0 MB | 0.21% | 12.80% | 8.80% | 0% | **29.99** |
+| **Single 1080p VFR** | 1 (0) | 138.98 / 139.0 MB | 129.80 MB | 93.8 MB | 0.15% | 6.82% | 7.02% | 0% | **29.99** |
+| **Single 4K @ 30 FPS (60s)** | 1 (0) | 247.79 / 247.9 MB | 251.33 MB | 201.3 MB | 0.17% | 16.38% | 19.89% | 0% | **30.06** |
+| **Dual 4K Identical @ 30 FPS (60s)** | **1 (0)** | **246.64 / 247.5 MB** | **249.67 MB** | **217.9 MB** | **0.24%** | **18.16%** | **17.17%** | **0%** | **30.04** |
+| **60-min Dual-4K Soak** | **1 (0)** | **247.6 → 240.7 MB** | **251.1 → 270.4 MB** | **217.9 → 215.4 MB** | — | 14.8–21.5% | 13.8–21.8% | **0%** | **494 loops / 0 err** |
 
-*\*On integrated GPUs, Windows counts shared GPU frame buffers inside the process Working Set. Windows Desktop Window Manager (DWM) independently uses GPU resources for desktop composition.*
+*Independent GPU engines (`3D`, `Video Decode`, `Copy`) are reported separately and never summed. Shared GPU memory (`ShrVRAM`) on integrated GPUs is reported separately and not double-counted as process RAM. Windows Desktop Window Manager (DWM) independently uses GPU resources for desktop composition.*
 
-See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the full breakdown, including the `ID3D11VideoProcessor` vs HLSL `NV12` shader trade-off.
+See [docs/PERFORMANCE_REPORT.md](docs/PERFORMANCE_REPORT.md) and [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the full frame-pacing matrix (`15/24/30/60 FPS`), before/after GPU optimization delta (`-29.2%` GPU 3D avg, `-97.4%` jitter), and minute-by-minute soak data.
+
+---
+
+## Known Limitations
+
+- **Unsigned Windows binary:** SmartScreen may warn on first run; verify the SHA-256 checksum and choose **More info → Run anyway**.
+- **Native video feature routing:** Unmuted audio playback, custom CSS filters, overlay opacity, and `.webm`/HTML plugins automatically route to the WebView2 fallback host rather than silently ignoring user settings.
+- **HDR PQ/HLG streams:** Explicitly rejected by the SDR `NV12` HLSL shader so playback falls back cleanly instead of displaying washed-out colors.
+- **Interactive hardware fault tests:** Physical monitor hot-unplug, Windows Explorer restart, and physical sleep/wake/lock transitions are verified via isolated automated tests rather than forced on the active desktop.
 
 ---
 
@@ -164,14 +176,14 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the full breakdown, including
 
 Download the latest release from **[GitHub Releases](https://github.com/MIANHANZALA/Vistara/releases/latest)**:
 
-- **NSIS Installer (Recommended):** `Vistara_1.1.0_x64-setup.exe`
-- **WiX MSI Installer:** `Vistara_1.1.0_x64_en-US.msi`
+- **NSIS Installer (Recommended):** `Vistara_1.1.1_x64-setup.exe`
+- **WiX MSI Installer:** `Vistara_1.1.1_x64_en-US.msi`
 - **Portable Executable:** `vistara.exe`
 - **Checksums:** `SHA256SUMS.txt`
 
 Verify integrity in PowerShell:
 ```powershell
-Get-FileHash .\Vistara_1.1.0_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Vistara_1.1.1_x64-setup.exe -Algorithm SHA256
 ```
 
 - **Portable usage:** Put `vistara.exe` in any writable folder and run it directly (`--minimized` starts directly in the system tray).
@@ -203,9 +215,11 @@ Detailed setup & troubleshooting: [docs/BUILDING.md](docs/BUILDING.md)
 ## Documentation
 
 - [Installation & User Setup Guide](docs/INSTALLATION.md)
+- [Release Notes (v1.1.1)](docs/RELEASE_NOTES_v1.1.1.md)
 - [Architecture Overview](docs/ARCHITECTURE.md)
 - [Building from Source](docs/BUILDING.md)
-- [Performance Benchmarks & Analysis](docs/PERFORMANCE.md)
+- [Performance Report (v1.1.1)](docs/PERFORMANCE_REPORT.md) · [Validation Report](docs/VALIDATION_REPORT.md) · [38-Bug Audit](docs/BUG_AUDIT_38.md)
+- [Performance History & Analysis](docs/PERFORMANCE.md)
 - [Troubleshooting & FAQ](docs/TROUBLESHOOTING.md)
 - [Catalog Providers](docs/CATALOG_PROVIDERS.md)
 - [Plugin SDK Guide](docs/PLUGINS.md)

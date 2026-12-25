@@ -1,4 +1,4 @@
-# Vistara Architecture (v1.1.0)
+# Vistara Architecture (v1.1.1)
 
 Vistara separates an **on-demand React + TypeScript UI shell** (`src/`) from a **lightweight Rust core & native Windows rendering engine** (`src-tauri/src/`).
 
