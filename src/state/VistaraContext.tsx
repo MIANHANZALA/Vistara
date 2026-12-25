@@ -1383,16 +1383,20 @@ export function VistaraProvider({ children }: { children: ReactNode }) {
     })
   }, [pushToast])
 
+  const settingsSaveSeqRef = useRef(0)
   const updateSettings = useCallback(
     (patch: Partial<AppSettings>) => {
+      const seq = ++settingsSaveSeqRef.current
       const prevSnapshot = settings
       const nextSettings = { ...prevSnapshot, ...patch }
       setSettings(nextSettings)
       if (isTauriRuntime()) {
         void saveSettingsIPC(nextSettings).then((saved) => {
           if (!saved) {
-            if (prevSnapshot) setSettings(prevSnapshot)
-            pushToast('Failed to save settings', 'Changes reverted', 'error')
+            if (seq === settingsSaveSeqRef.current) {
+              if (prevSnapshot) setSettings(prevSnapshot)
+              pushToast('Failed to save settings', 'Changes reverted', 'error')
+            }
             return
           }
           void getEffectiveEngineConfig().then((cfg) => {

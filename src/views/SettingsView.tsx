@@ -344,7 +344,7 @@ export default function SettingsView() {
           />
           <div className="space-y-4 p-5 pt-2">
             <div className="flex items-center justify-between rounded-2xl border border-line bg-bg/45 p-3.5">
-              <BrandLogo size={34} subtitle="v1.1.0 · MIT Open Source" />
+              <BrandLogo size={34} subtitle="v1.1.1 · MIT Open Source" />
               <Badge tone="neutral">Tauri 2 + Rust</Badge>
             </div>
 

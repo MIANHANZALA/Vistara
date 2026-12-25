@@ -840,7 +840,12 @@ impl WallpaperEngine {
                         let p = Path::new(path_str);
                         if let Some(previous) = &previous_path {
                             if !previous.ends_with("active-static-wallpaper.png") {
-                                db.save_monitor_previous_wallpaper_if_unset(&m.id, previous)?;
+                                if let Err(error) =
+                                    db.save_monitor_previous_wallpaper_if_unset(&m.id, previous)
+                                {
+                                    rollback(&applied_static, &applied_live);
+                                    return Err(error);
+                                }
                             }
                         }
                         if p.is_file() {
@@ -957,6 +962,8 @@ impl WallpaperEngine {
                             guard.configs.remove(&m.id);
                         }
                     }
+                    drop(guard);
+                    rollback(&applied_static, &applied_live);
                     return Err(error);
                 }
                 guard.configs.insert(m.id.clone(), rec);

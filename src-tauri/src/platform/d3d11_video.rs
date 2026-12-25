@@ -1144,7 +1144,7 @@ float4 PSMain(VSOut i) : SV_Target {
         let mut loop_count = 0u64;
         let mut frames_presented = 0u64;
         let mut frames_pacing_skipped = 0u64;
-        let mut frames_late_dropped = 0u64;
+        let mut frames_late_resyncs = 0u64;
         let mut inter_present_total = 0.0f64;
         let mut jitter_ms_max = 0.0f64;
         let mut previous_present: Option<Instant> = None;
@@ -1254,11 +1254,11 @@ float4 PSMain(VSOut i) : SV_Target {
                 } else {
                     0.0
                 };
-                tracing::info!(path = %path.display(), loop_count, frames_presented, frames_pacing_skipped, frames_late_dropped, actual_fps, loop_elapsed_seconds, jitter_ms_avg, jitter_ms_max, "D3D11 video loop wrapped");
+                tracing::info!(path = %path.display(), loop_count, frames_presented, frames_pacing_skipped, frames_late_resyncs, actual_fps, loop_elapsed_seconds, jitter_ms_avg, jitter_ms_max, "D3D11 video loop wrapped");
                 loop_started = Instant::now();
                 frames_presented = 0;
                 frames_pacing_skipped = 0;
-                frames_late_dropped = 0;
+                frames_late_resyncs = 0;
                 inter_present_total = 0.0;
                 jitter_ms_max = 0.0;
                 previous_present = None;
@@ -1284,7 +1284,7 @@ float4 PSMain(VSOut i) : SV_Target {
                         thread::sleep(Duration::from_secs_f64(wait_secs));
                     }
                 } else if delta_100ns < -1_000_000 {
-                    frames_late_dropped += 1;
+                    frames_late_resyncs += 1;
                     clock.reset(timestamp_100ns.max(0));
                 }
             }
